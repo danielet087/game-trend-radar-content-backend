@@ -234,6 +234,27 @@ class ContentPublicationTests(LocalGitFixture):
         self.assertEqual(result["failures"], latest["failures"])
         self.assertEqual(result["pending_enrichment"], {"456": ["missing_record"]})
 
+    def test_unchanged_reconciliation_still_moves_the_receipt_time(self):
+        self.freeze()
+        master = self.root / "master.json"
+        write_json(master, {"games": [record(101), record(123)]})
+        status = {"complete": True, "failures": {}, "pending_enrichment": {},
+                  "generated_at": CHECKED, "attempted": 0, "enriched": 0, "pending_count": 0}
+        write_json(self.frontend / "data/content_refresh_status.json", status)
+        self.publish(freeze_reconciliation(self.frontend, master_path=master,
+                                           input_revision=self.git(self.frontend, "rev-parse", "HEAD"), source_revision="a" * 40))
+        first = self.remote_json("data/content_refresh_status.json")
+        index = self.remote_json("data/index.json")
+        self.git(self.frontend, "fetch", "origin", "main")
+        self.git(self.frontend, "reset", "--hard", "origin/main")
+        later = "2021-01-01T00:00:00Z"
+        write_json(self.frontend / "data/content_refresh_status.json", {**status, "generated_at": later})
+        self.publish(freeze_reconciliation(self.frontend, master_path=master,
+                                           input_revision=self.git(self.frontend, "rev-parse", "HEAD"), source_revision="a" * 40))
+        self.assertEqual(self.remote_json("data/content_refresh_status.json"), {**first, "generated_at": later})
+        # Other unchanged documents still keep their published times.
+        self.assertEqual(self.remote_json("data/index.json"), index)
+
     def test_partial_batch_does_not_become_complete_when_other_publisher_fills_gap(self):
         self.freeze()
         master = self.root / "master.json"
