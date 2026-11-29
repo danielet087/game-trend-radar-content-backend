@@ -27,6 +27,9 @@ OWNED_PATHS = (
 )
 MANIFEST_PATH = "publication/steam_content.json"
 ACTIVITY_ORIGINS_PATH = "publication/activity_origins.json"
+# The receipt's time says when reconciliation last succeeded, and the
+# frontend watchdog reads it, so it moves even when nothing else changed.
+RECEIPT_PATH = "content_refresh_status.json"
 ACTIVITY_ORIGIN_LIMIT = 1000
 EVENT_ACTIONS = frozenset({"", "workflow_dispatch", "steam_game_qualified",
                            "steam_game_twitch_discovered", "steam_game_refresh"})
@@ -320,7 +323,7 @@ def _documents(data_dir: Path) -> dict[str, dict]:
 def _keep_unchanged_times(data_dir: Path, before: dict[str, dict], original_text: dict[str, str]) -> None:
     for name, old in before.items():
         path = data_dir / name
-        if not path.is_file() or "generated_at" not in old:
+        if name == RECEIPT_PATH or not path.is_file() or "generated_at" not in old:
             continue
         current = load_json(path)
         if {key: value for key, value in current.items() if key != "generated_at"} == {key: value for key, value in old.items() if key != "generated_at"}:
