@@ -417,6 +417,11 @@ class DispatchContractTests(unittest.TestCase):
                      'external_game_id': '999', 'external_game_source': '42', 'game': '789'}]}}}
         return registry, discovery
 
+    @staticmethod
+    def evidence(registry, discovery):
+        from radar_backend.jobs.validate_content_event import EVIDENCE_PATHS
+        return {}, {path: json.dumps(value).encode() for path, value in zip(EVIDENCE_PATHS, (registry, discovery))}
+
     def test_event_validates_same_commit_and_enrollment_before_low_count(self):
         registry, discovery = self.snapshots()
         self.assertTrue(validate_twitch_snapshot(proof(), registry, discovery))
@@ -425,24 +430,26 @@ class DispatchContractTests(unittest.TestCase):
             env = {'APPID': '123', 'OFFICIAL_FOLLOWERS': '0', 'RELEASE_DATE': '2030-01-01',
                    'TWITCH_ADMISSION_JSON': json.dumps(proof()), 'EVENT_ACTION': 'steam_game_twitch_discovered',
                    'TWITCH_ADMISSION_PATH': str(dest)}
-            responses = [io.BytesIO(json.dumps(x).encode()) for x in (registry, discovery)]
-            with patch.dict(os.environ, env), patch('urllib.request.urlopen', side_effect=responses) as fetch:
+            with patch.dict(os.environ, env), patch('radar_core.storage.primary.read_files',
+                                                     return_value=self.evidence(registry, discovery)) as read:
                 exec(compile(self.event_script(), '<workflow event>', 'exec'), {})
             self.assertEqual(json.loads(dest.read_text()), proof())
-            self.assertTrue(all('/' + ('a' * 40) + '/data/' in call.args[0] for call in fetch.call_args_list))
+            # An older proof names its Git commit; the database finds that version through its projection.
+            self.assertEqual(read.call_args.kwargs, {'revision': 'a' * 40})
 
     def test_refresh_preserves_proof_and_ordinary_gate_remains_5000(self):
         with tempfile.TemporaryDirectory() as tmp:
             env = {'APPID': '123', 'OFFICIAL_FOLLOWERS': '4999', 'RELEASE_DATE': '2030-01-01',
                    'TWITCH_ADMISSION_JSON': 'null', 'EVENT_ACTION': 'steam_game_refresh',
                    'TWITCH_ADMISSION_PATH': str(Path(tmp) / 'proof.json')}
-            with patch.dict(os.environ, env), patch('urllib.request.urlopen') as fetch:
+            with patch.dict(os.environ, env), patch('radar_core.storage.primary.read_files') as read:
                 with self.assertRaises(SystemExit):
                     exec(compile(self.event_script(), '<workflow event>', 'exec'), {})
-                fetch.assert_not_called()
+                read.assert_not_called()
             registry, discovery = self.snapshots()
             env['TWITCH_ADMISSION_JSON'] = json.dumps(proof())
-            with patch.dict(os.environ, env), patch('urllib.request.urlopen', side_effect=[io.BytesIO(json.dumps(x).encode()) for x in (registry, discovery)]):
+            with patch.dict(os.environ, env), patch('radar_core.storage.primary.read_files',
+                                                     return_value=self.evidence(registry, discovery)):
                 exec(compile(self.event_script(), '<workflow event>', 'exec'), {})
 
     def test_wrong_source_link_or_enrollment_rejected(self):
