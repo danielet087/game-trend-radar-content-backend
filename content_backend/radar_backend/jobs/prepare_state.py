@@ -5,7 +5,6 @@ import argparse
 import json
 import os
 from pathlib import Path
-import subprocess
 
 FRONTEND = "danielet087/game-trend-radar"
 BACKEND = "danielet087/game-trend-radar-backend"
@@ -13,13 +12,7 @@ MASTER = "data/steam_upcoming_master.json"
 
 
 def prepare(frontend, *, backend=None, storage=None):
-    if os.environ.get("RADAR_DATABASE_PRIMARY") != "1":
-        result = {}
-        if backend is not None:
-            result["master_revision"] = subprocess.run(
-                ["git", "rev-parse", "HEAD"], cwd=backend, check=True,
-                capture_output=True, text=True).stdout.strip()
-        return result
+    # The database is the only source since 2026-10-16; there is no Git mode to fall back to.
     if storage is None:
         from radar_core.storage import primary as storage
     head = storage.hydrate(frontend, FRONTEND, clean_baseline=True)

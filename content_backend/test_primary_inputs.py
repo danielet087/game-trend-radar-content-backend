@@ -30,7 +30,7 @@ class PrimaryInputTests(unittest.TestCase):
         store.hydrate.return_value = {"revision": "database-front", "generation": 8}
         raw = b'{"games":[{"appid":12}],"extra":"preserved"}'
         store.read_files.return_value = ({"revision": "database-master"}, {MASTER: raw})
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {"RADAR_DATABASE_PRIMARY": "1"}):
+        with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
             result = prepare(base / "frontend", backend=base / "backend", storage=store)
             self.assertEqual((base / "backend" / MASTER).read_bytes(), raw)
@@ -38,19 +38,17 @@ class PrimaryInputTests(unittest.TestCase):
             store.hydrate.assert_called_once_with(base / "frontend", FRONTEND, clean_baseline=True)
             store.read_files.assert_called_once_with(BACKEND, [MASTER])
 
-    def test_primary_failure_never_uses_git_as_fallback(self):
+    def test_a_database_failure_stops_preparation(self):
         store = Mock()
         store.hydrate.side_effect = RuntimeError("database unavailable")
-        with patch.dict(os.environ, {"RADAR_DATABASE_PRIMARY": "1"}), \
-             patch("radar_backend.jobs.prepare_state.subprocess.run") as git:
-            with self.assertRaises(RuntimeError):
-                prepare(Path("frontend"), backend=Path("backend"), storage=store)
-            git.assert_not_called()
+        with self.assertRaises(RuntimeError):
+            prepare(Path("frontend"), backend=Path("backend"), storage=store)
+        store.read_files.assert_not_called()
 
     def test_source_revision_is_database_input_and_missing_hydration_fails(self):
-        with patch.dict(os.environ, {"RADAR_DATABASE_PRIMARY": "1", "RADAR_INPUT_REVISION": "database-revision"}):
+        with patch.dict(os.environ, {"RADAR_INPUT_REVISION": "database-revision"}):
             self.assertEqual(_revision(Path("missing")), "database-revision")
-        with patch.dict(os.environ, {"RADAR_DATABASE_PRIMARY": "1", "RADAR_INPUT_REVISION": ""}):
+        with patch.dict(os.environ, {"RADAR_INPUT_REVISION": ""}):
             with self.assertRaises(RuntimeError):
                 _revision(Path("missing"))
 
@@ -60,7 +58,7 @@ class PrimaryInputTests(unittest.TestCase):
         store = Mock()
         store.read_files.return_value = ({}, {path: json.dumps(value).encode()
             for path, value in zip(EVIDENCE_PATHS, (registry, discovery))})
-        env = {"RADAR_DATABASE_PRIMARY": "1", "APPID": "123", "OFFICIAL_FOLLOWERS": "",
+        env = {"APPID": "123", "OFFICIAL_FOLLOWERS": "",
                "RELEASE_DATE": "2030-01-01", "TWITCH_ADMISSION_JSON": json.dumps(admission),
                "EVENT_ACTION": "steam_game_twitch_discovered"}
         self.assertEqual(validate_event(env, storage=store), admission)
@@ -74,27 +72,23 @@ class PrimaryInputTests(unittest.TestCase):
         store = Mock()
         store.read_files.return_value = ({}, {path: json.dumps(value).encode()
             for path, value in zip(EVIDENCE_PATHS, (registry, discovery))})
-        env = {"RADAR_DATABASE_PRIMARY": "1", "APPID": "123", "OFFICIAL_FOLLOWERS": "240",
+        env = {"APPID": "123", "OFFICIAL_FOLLOWERS": "240",
                "RELEASE_DATE": "2030-01-01", "TWITCH_ADMISSION_JSON": json.dumps(admission),
                "EVENT_ACTION": "steam_game_twitch_discovered"}
-        opener = Mock(side_effect=AssertionError("Git fallback"))
-        self.assertEqual(validate_event(env, storage=store, opener=opener), admission)
+        self.assertEqual(validate_event(env, storage=store), admission)
         store.read_files.assert_called_once_with(FRONTEND, EVIDENCE_PATHS, revision="a" * 40)
-        opener.assert_not_called()
         discovery["games"]["456"]["steam_appids"] = [999]
         store.read_files.return_value[1][EVIDENCE_PATHS[1]] = json.dumps(discovery).encode()
         with self.assertRaises(ValueError):
-            validate_event(env, storage=store, opener=opener)
+            validate_event(env, storage=store)
 
-    def test_missing_immutable_proof_evidence_fails_without_network_fallback(self):
+    def test_missing_immutable_proof_evidence_fails(self):
         store = Mock()
         store.read_files.side_effect = RuntimeError("Unknown immutable revision")
-        opener = Mock(side_effect=AssertionError("Git fallback"))
-        env = {"RADAR_DATABASE_PRIMARY": "1", "APPID": "123", "OFFICIAL_FOLLOWERS": "240",
+        env = {"APPID": "123", "OFFICIAL_FOLLOWERS": "240",
                "RELEASE_DATE": "2030-01-01", "TWITCH_ADMISSION_JSON": json.dumps(proof())}
         with self.assertRaises(RuntimeError):
-            validate_event(env, storage=store, opener=opener)
-        opener.assert_not_called()
+            validate_event(env, storage=store)
 
     def test_database_proof_checks_manifest_generation_and_actual_enrollment(self):
         admission = proof()
@@ -106,20 +100,18 @@ class PrimaryInputTests(unittest.TestCase):
         head = {"manifest_digest": "b" * 64, "generation": 17}
         store.read_files.return_value = (head, {path: json.dumps(value).encode()
             for path, value in zip(EVIDENCE_PATHS, (registry, discovery))})
-        env = {"RADAR_DATABASE_PRIMARY": "1", "APPID": "123", "OFFICIAL_FOLLOWERS": "240",
+        env = {"APPID": "123", "OFFICIAL_FOLLOWERS": "240",
                "RELEASE_DATE": "2030-01-01", "TWITCH_ADMISSION_JSON": json.dumps(admission)}
-        opener = Mock(side_effect=AssertionError("Git fallback"))
-        self.assertEqual(validate_event(env, storage=store, opener=opener), admission)
+        self.assertEqual(validate_event(env, storage=store), admission)
         store.read_files.assert_called_once_with(FRONTEND, EVIDENCE_PATHS, revision="b" * 64)
         head["generation"] = 18
         with self.assertRaises(ValueError):
-            validate_event(env, storage=store, opener=opener)
+            validate_event(env, storage=store)
         head["generation"] = 17
         registry["games"]["456"]["tracking_sources"]["twitch_new"]["enrollment"]["viewer_count"] = 7001
         store.read_files.return_value[1][EVIDENCE_PATHS[0]] = json.dumps(registry).encode()
         with self.assertRaises(ValueError):
-            validate_event(env, storage=store, opener=opener)
-        opener.assert_not_called()
+            validate_event(env, storage=store)
 
 
 if __name__ == "__main__":
