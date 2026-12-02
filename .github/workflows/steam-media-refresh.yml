@@ -129,3 +129,4 @@ jobs:
         with:
           workflow-key: steam-media-refresh.yml
           job-name: refresh
+          completion-step: "Publish frozen media against latest frontend"
