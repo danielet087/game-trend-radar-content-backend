@@ -14,8 +14,8 @@ from radar_backend.publication import catalog
 from radar_backend.publication.description_snapshot import FrozenDescriptionPublication, OWNED_PATHS, freeze
 from radar_backend.publication.content_snapshot import validate_snapshot
 from radar_backend.state.json_documents import load_json, write_json
-from radar_core.publication import SubprocessGitRepository, publish_with_retry
-from test_content_publication import LocalGitFixture, record
+from radar_core.publication import publish_with_retry
+from test_content_publication import DatabaseFixture, record
 
 NOW = datetime(2026, 10, 15, 1, 49, tzinfo=timezone.utc)
 
@@ -194,16 +194,16 @@ class DescriptionCollectionTests(unittest.TestCase):
         self.assertEqual([call["context"]["language"] for call in calls], list(cli.LANGUAGES))
 
 
-class DescriptionPublicationTests(LocalGitFixture):
+class DescriptionPublicationTests(DatabaseFixture):
     def prepare(self):
         data = self.frontend / "data"
         with patch.object(cli, "fetch_locales", return_value=locales([101], traditional="新的官方繁中介紹")):
             cli.localize(data, force=True)
-        return freeze(self.frontend, input_revision=self.git(self.frontend, "rev-parse", "HEAD"))
+        return freeze(self.frontend, input_revision=self.revision())
 
     def publish(self, frozen):
         replay = FrozenDescriptionPublication(frozen)
-        receipt = publish_with_retry(SubprocessGitRepository(self.frontend, disposable_checkout=True), replay,
+        receipt = publish_with_retry(self.workspace(), replay,
                                      paths=OWNED_PATHS, message="Descriptions", input_revision=frozen["input_revision"],
                                      payload_revision=replay.payload_revision, max_attempts=3)
         return receipt, replay
@@ -214,8 +214,7 @@ class DescriptionPublicationTests(LocalGitFixture):
                        content_enriched_at="2026-10-15T01:00:00Z", header_image="new.jpg")
         catalog.upsert_sharded(self.other / "data", newer, newer["release_start"], force=True)
         catalog.upsert_sharded(self.other / "data", record(456), "2099-01-01", force=True)
-        self.commit(self.other, "Concurrent official evidence")
-        self.git(self.other, "push", "origin", "HEAD:main")
+        self.push()
         self.publish(frozen)
         row = self.remote_json("data/games/101.json")
         self.assertEqual(row["followers"], 9000)
@@ -229,11 +228,13 @@ class DescriptionPublicationTests(LocalGitFixture):
         newer = record(101, short_description="較新的官方介紹內容", short_description_source="steam_tchinese",
                        description_checked_at="2099-01-01T00:00:00Z")
         catalog.upsert_sharded(self.other / "data", newer, newer["release_start"], force=True)
-        self.commit(self.other, "Newer description")
-        self.git(self.other, "push", "origin", "HEAD:main")
+        self.push()
         _, replay = self.publish(frozen)
         self.assertEqual(self.remote_json("data/games/101.json")["short_description"], "較新的官方介紹內容")
         self.assertEqual(replay.result["superseded_appids"], [101])
+
+    def test_descriptions_write_what_the_git_publisher_wrote(self):
+        self.assert_same_commit_as_git(FrozenDescriptionPublication, self.prepare(), OWNED_PATHS)
 
 
 if __name__ == "__main__":

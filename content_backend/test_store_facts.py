@@ -243,12 +243,12 @@ class StoreFactRefreshTests(MediaPublicationTests):
         self.assertEqual(replay.result["store_facts"], "written")
         self.assertIn("101", self.remote_json("data/store_facts.json")["games"])
 
-        again = freeze(self.frontend, input_revision=self.git(self.frontend, "rev-parse", "HEAD"))
-        self.git(self.other, "fetch", "origin", "main")
-        self.git(self.other, "reset", "--hard", "origin/main")
+        # The next run starts from what was published.
+        self.reset(self.frontend)
+        again = freeze(self.frontend, input_revision=self.revision())
+        self.reset(self.other)
         write_json(self.other / "data/excluded_appids.json", {"appids": [101]})
-        self.commit(self.other, "Adult audit exclusion")
-        self.git(self.other, "push", "origin", "HEAD:main")
+        self.push()
         _, replay = self.publish(again)
         self.assertEqual(self.remote_json("data/store_facts.json")["games"], {})
 
@@ -256,8 +256,7 @@ class StoreFactRefreshTests(MediaPublicationTests):
         frozen = self.prepare()
         newer = {**frozen["store_facts"], "checked_at": "2099-01-01T00:00:00Z"}
         write_json(self.other / "data/store_facts.json", newer)
-        self.commit(self.other, "Newer store facts")
-        self.git(self.other, "push", "origin", "HEAD:main")
+        self.push()
         _, replay = self.publish(frozen)
         self.assertEqual(replay.result["store_facts"], "superseded")
         self.assertEqual(self.remote_json("data/store_facts.json")["checked_at"], "2099-01-01T00:00:00Z")

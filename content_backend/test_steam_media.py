@@ -14,8 +14,8 @@ from radar_backend.domain.steam_media import (MAX_SCREENSHOTS, MAX_TRAILERS, MIN
 from radar_backend.publication import catalog
 from radar_backend.publication.media_snapshot import FrozenMediaPublication, OWNED_PATHS, freeze
 from radar_backend.state.json_documents import load_json, write_json
-from radar_core.publication import SubprocessGitRepository, publish_with_retry
-from test_content_publication import LocalGitFixture, record
+from radar_core.publication import publish_with_retry
+from test_content_publication import DatabaseFixture, record
 
 NOW = datetime(2026, 11, 19, 2, 0, tzinfo=timezone.utc)
 STAMP = "?t=1794985748"
@@ -229,16 +229,16 @@ class MediaRefreshTests(unittest.TestCase):
         self.assertEqual(len(rows), 60)
 
 
-class MediaPublicationTests(LocalGitFixture):
+class MediaPublicationTests(DatabaseFixture):
     def prepare(self, **items):
         def lookup(appids, *_):
             return {str(appid): items.get(str(appid), item(appid)) for appid in appids}
         cli.refresh(self.frontend / "data", fetch=lookup)
-        return freeze(self.frontend, input_revision=self.git(self.frontend, "rev-parse", "HEAD"))
+        return freeze(self.frontend, input_revision=self.revision())
 
     def publish(self, frozen):
         replay = FrozenMediaPublication(frozen)
-        receipt = publish_with_retry(SubprocessGitRepository(self.frontend, disposable_checkout=True), replay,
+        receipt = publish_with_retry(self.workspace(), replay,
                                      paths=OWNED_PATHS, message="Media", input_revision=frozen["input_revision"],
                                      payload_revision=replay.payload_revision, max_attempts=3)
         return receipt, replay
@@ -248,8 +248,7 @@ class MediaPublicationTests(LocalGitFixture):
         newer = record(101, followers=9000, follower_checked_at="2026-10-15T01:00:00Z",
                        content_enriched_at="2026-10-15T01:00:00Z")
         catalog.upsert_sharded(self.other / "data", newer, newer["release_start"], force=True)
-        self.commit(self.other, "Concurrent official evidence")
-        self.git(self.other, "push", "origin", "HEAD:main")
+        self.push()
         _, replay = self.publish(frozen)
         self.assertEqual(self.remote_json("data/games/101.json")["followers"], 9000)
         self.assertEqual(self.remote_json("data/media/101.json")["developers"], ["CAPCOM Co., Ltd."])
@@ -262,8 +261,7 @@ class MediaPublicationTests(LocalGitFixture):
         newer = media_document(101, media_content(101, item(101, trailers=[trailer(101, "Newest")])),
                                "2099-01-01T00:00:00Z", "store")
         write_json(self.other / "data/media/101.json", newer)
-        self.commit(self.other, "Newer media")
-        self.git(self.other, "push", "origin", "HEAD:main")
+        self.push()
         _, replay = self.publish(frozen)
         self.assertEqual(self.remote_json("data/media/101.json")["trailers"][0]["name"], "Newest")
         self.assertEqual(replay.result["superseded_appids"], [101])
@@ -271,34 +269,34 @@ class MediaPublicationTests(LocalGitFixture):
     def test_a_game_excluded_meanwhile_gets_no_media(self):
         frozen = self.prepare()
         write_json(self.other / "data/excluded_appids.json", {"appids": [101]})
-        self.commit(self.other, "Adult audit exclusion")
-        self.git(self.other, "push", "origin", "HEAD:main")
+        self.push()
         _, replay = self.publish(frozen)
         self.assertEqual(replay.result["superseded_appids"], [101])
-        listing = self.git(self.root, "--git-dir", str(self.remote), "ls-tree", "-r", "--name-only", "main", "data/media")
-        self.assertEqual(listing, "")
+        self.assertEqual(self.remote_paths("data/media/"), [])
 
     def test_nothing_due_skips_publication(self):
         from radar_backend.jobs import publish_media
         self.prepare()
-        frozen = freeze(self.frontend, input_revision=self.git(self.frontend, "rev-parse", "HEAD"))
+        frozen = freeze(self.frontend, input_revision=self.revision())
         frozen["documents"], frozen["store_facts"] = [], None
         frozen["status"].update(due_count=0, removed_appids=[], updated_appids=[])
         batch, receipt = self.root / "batch.json", self.root / "receipt.json"
         write_json(batch, frozen)
-        head = self.git(self.root, "--git-dir", str(self.remote), "rev-parse", "main")
-        argv = ["publish_media", "publish", "--frontend", str(self.frontend), "--frozen", str(batch),
-                "--receipt", str(receipt)]
+        head = self.head()
+        argv = ["publish_media", "publish", "--frozen", str(batch), "--receipt", str(receipt)]
         with patch("sys.argv", argv):
             publish_media.main()
         self.assertEqual(load_json(receipt)["job_result"]["status"], "skipped")
-        self.assertEqual(self.git(self.root, "--git-dir", str(self.remote), "rev-parse", "main"), head)
+        self.assertEqual(self.head(), head)
 
     def test_malformed_frozen_batches_are_rejected(self):
         frozen = self.prepare()
         frozen["documents"][0]["hero_image"] = "https://evil.example/hero.jpg"
         with self.assertRaises(RuntimeError):
             FrozenMediaPublication(frozen)
+
+    def test_media_writes_what_the_git_publisher_wrote(self):
+        self.assert_same_commit_as_git(FrozenMediaPublication, self.prepare(), OWNED_PATHS)
 
 
 if __name__ == "__main__":

@@ -7,7 +7,7 @@
 - 即時事件：`steam_game_qualified`／`steam_game_refresh`／`steam_game_twitch_discovered`，補充單一 AppID，成功後合併公開資料。
 - 定時對帳：台灣時間每日 07:30、19:30，由既有 [Cloudflare 排程控制器](https://github.com/danielet087/game-trend-radar-twitch-backend/tree/main/scheduler/cloudflare) 透過 `workflow_dispatch` 觸發；原 GitHub `schedule` 已移除。比對主後端與公開資料，先補未來新作，再補已收錄的歷史遊戲。每輪最多 60 款、40 分鐘內停止啟動新請求。既有 `repository_dispatch` 內容事件繼續即時處理。
 
-Twitch 正式新作是獨立收錄來源，可低於 5,000 Steam Followers。新事件與後續 refresh 必須提供完整 `twitch_admission`；內容後端讀取證據指定的同一 GitHub commit，核對 Twitch 正式入列、IGDB 身分與官方 Steam 外部 AppID，再驗證台灣商店正式遊戲、確切日期及成人內容規則。官方 Followers 仍由主後端查詢並提供，失敗不補零。沒有有效來源證據的事件沿用既有門檻。
+Twitch 正式新作是獨立收錄來源，可低於 5,000 Steam Followers。新事件與後續 refresh 必須提供完整 `twitch_admission`；內容後端從資料庫讀取證據指定的同一版本（較早證據記的 GitHub commit 由資料庫的投影紀錄對到），核對 Twitch 正式入列、IGDB 身分與官方 Steam 外部 AppID，再驗證台灣商店正式遊戲、確切日期及成人內容規則。官方 Followers 仍由主後端查詢並提供，失敗不補零。沒有有效來源證據的事件沿用既有門檻。
 
 正式 Twitch 新作的確切台灣商店日期與 Store Browse 時間戳不同時，以同一 AppID 的 `cc=TW`、`l=tchinese` 官方完整日期作月曆依據，記錄 `release_date_normalization=steam_taiwan_store_date_authoritative`、來源與驗證時間。原始 UTC、實際換算的台灣日期與衝突診斷仍完整保存，不偽造時間戳。只有完整來源、日期與診斷互相一致的紀錄能使用此規則；沒有完整日期仍延後處理。既有 UTC 跨午夜一天的正常化規則保留。
 
@@ -64,7 +64,7 @@ python content_backend/localize_descriptions.py --data-dir /path/to/frontend/dat
 
 `--force` 可忽略到期時間，但仍遵守每輪數量上限。`--cache-dir` 只輸出本輪診斷資料，絕不讀取舊三語回應來冒充新鮮官方查詢。
 
-簡介、月份、清單、catalog 與 checkpoint 在同一 commit 發布。發布衝突使用共用 `publish_with_retry`，僅重播已凍結的簡介欄位，不重新呼叫 Steam，也不覆蓋併發更新的 Followers、日期或其他內容。較新的官方簡介檢查時間優先。發布收據保存真實 Git commit，`data/publication/steam_descriptions.json` 保存最後發布的排程 slot 以避免同一 slot 重做。
+簡介、月份、清單、catalog 與 checkpoint 在同一次資料庫寫入發布。發布衝突使用共用 `publish_with_retry`，僅重播已凍結的簡介欄位，不重新呼叫 Steam，也不覆蓋併發更新的 Followers、日期或其他內容。較新的官方簡介檢查時間優先。發布收據保存資料庫版本，`data/publication/steam_descriptions.json` 保存最後發布的排程 slot 以避免同一 slot 重做。
 
 ## 主視覺、截圖與預告（`data/media/{appid}.json`）
 
@@ -118,13 +118,13 @@ python content_backend/refresh_references.py --data-dir /path/to/frontend/data -
 - `data/index.json`、`data/lists/*.json`：索引。
 - `data/steam_upcoming.json`：一致的舊格式備援。
 
-上述檔案在同一 commit 發布。比對完整欄位，不能只比筆數或事件 signature。發布衝突時重新合併最新前端；已抓取的成功內容保存在 runner 暫存，重試發布時不再次呼叫 Steam。較舊官方事件不能覆蓋較新已公開的 Followers／日期。
+上述檔案在同一次資料庫寫入發布。比對完整欄位，不能只比筆數或事件 signature。發布衝突時重新合併最新前端；已抓取的成功內容保存在 runner 暫存，重試發布時不再次呼叫 Steam。較舊官方事件不能覆蓋較新已公開的 Followers／日期。
 
-發布由 `radar_backend.jobs.publish_content` 組裝固定版本 `radar_core.publication` 共用 adapter。單款最多 12 次、對帳最多 8 次；對帳的來源收集和失敗冷卻只執行一次。`data/publication/steam_content.json` 與 catalog 同 commit 保存來源及實際資料版本，push 確認後才另產生包含真實 Git commit 的 artifact 收據。空 diff 同樣需要 remote 確認；未確認會失敗，partial 批次仍如實回報 partial。
+發布由 `radar_backend.jobs.publish_content` 組裝固定版本 radar-core 的 `publish_with_retry` 與 `DatabaseWorkspace`：每次嘗試在暫存資料夾放主庫最新快照、重播凍結批次，再以世代檢查（compare-and-swap）寫回；被別的寫入搶先就從最新快照重試。單款最多 12 次、對帳最多 8 次；對帳的來源收集和失敗冷卻只執行一次。`data/publication/steam_content.json` 與 catalog 同一次寫入保存來源及實際資料版本，寫入確認後才另產生包含資料庫版本的 artifact 收據。同一批重複發布視為同一次寫入、不會改動資料；用完重試次數會失敗，partial 批次仍如實回報 partial。
 
 發布前先嚴格檢查既有 JSON；損壞檔案不會被當成空資料覆蓋。AppID、月份、清單、index、legacy 及 v3 browser catalog 的內容必須一致。架構細節見 [backend-architecture.md](docs/backend-architecture.md)。
 
-`data/publication/activity_origins.json` 與公開 catalog 在同一 commit 記錄本次實際新增或改日期的遊戲，保留最近 1,000 筆。觸發事件於收集後凍結，發布衝突只重新比較最新公開 catalog；重試及僅修改圖片、名稱等內容不會重複產生活動。`steam_game_twitch_discovered` 標為 `twitch_rankings`、`steam_game_qualified` 標為 `steam_official_verification`、`steam_game_refresh` 標為 `steam_metadata_refresh`，定時對帳標為 `steam_catalog_sync`。既有 Twitch 收錄證據不代表本次日期更新也來自 Twitch。只有上游明示 `discovery_source=steam_daily_search`，且來源 repository 與 workflow 分別為 `danielet087/game-trend-radar-backend`、`steam-two-phase.yml` 時，官方資格事件才標為 `steam_daily_search`；目前未提供這組證據的事件沿用官方驗證標示。
+`data/publication/activity_origins.json` 與公開 catalog 在同一次寫入記錄本次實際新增或改日期的遊戲，保留最近 1,000 筆。觸發事件於收集後凍結，發布衝突只重新比較最新公開 catalog；重試及僅修改圖片、名稱等內容不會重複產生活動。`steam_game_twitch_discovered` 標為 `twitch_rankings`、`steam_game_qualified` 標為 `steam_official_verification`、`steam_game_refresh` 標為 `steam_metadata_refresh`，定時對帳標為 `steam_catalog_sync`。既有 Twitch 收錄證據不代表本次日期更新也來自 Twitch。只有上游明示 `discovery_source=steam_daily_search`，且來源 repository 與 workflow 分別為 `danielet087/game-trend-radar-backend`、`steam-two-phase.yml` 時，官方資格事件才標為 `steam_daily_search`；目前未提供這組證據的事件沿用官方驗證標示。
 
 `public_catalog.py` 的欄位投影與主後端同名模組同步維護。
 
@@ -135,7 +135,7 @@ python -m pip install -r content_backend/requirements.txt
 PYTHONPATH=content_backend python -m unittest discover -s content_backend -p "test_*.py" -q
 ```
 
-仍使用既有 `FRONTEND_REPO_TOKEN`，寫入 `danielet087/game-trend-radar`；未改動憑證或存取範圍。
+正式工作只需要 `TURSO_DATABASE_URL`、`TURSO_AUTH_TOKEN`：輸入從資料庫寫進一般資料夾，發布寫回資料庫，不 clone、不 push，2026-12-02 起不再使用 `FRONTEND_REPO_TOKEN`。離線測試用自己的 SQLite 資料庫，workflow 跑測試的那一步把 Turso 設定清空。
 
 ## 一般限制級作品的通用內容判斷
 

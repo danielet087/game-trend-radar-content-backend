@@ -5,13 +5,14 @@ import copy
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
-import subprocess
 
 from radar_core.domain.mature_content import decide_content
 from radar_core.domain.twitch_admission import aware_time, is_twitch_qualified
 from radar_core.publication import snapshot_revision
+from radar_core.storage.workspace import BASELINE
 from radar_backend.adapters.catalog_rules import metadata_gaps, keep_newer_release
 from radar_backend.domain.catalog import qualified_source
 from radar_backend.domain.content import TAIPEI, valid_date
@@ -136,22 +137,41 @@ def _owned(path: str) -> bool:
     )
 
 
+def _hydrated_manifest(frontend: Path) -> dict:
+    """What prepare_state hydrated: radar-core's workspace baseline in the folder."""
+    try:
+        baseline = load_json(frontend / BASELINE)
+    except (OSError, ValueError):
+        baseline = None
+    head = baseline.get("head") if isinstance(baseline, dict) else None
+    manifest = head.get("manifest") if isinstance(head, dict) else None
+    if (not isinstance(baseline, dict) or baseline.get("schema_version") != 1 or not isinstance(manifest, dict)
+            or any(not isinstance(entry, dict) or not isinstance(entry.get("digest"), str)
+                   for entry in manifest.values())):
+        raise RuntimeError("Content inputs were not hydrated from the database")
+    return manifest
+
+
 def changed_paths(frontend: Path) -> list[str]:
-    """Freeze may accept generated JSON, but never unrelated local modifications."""
-    output = subprocess.run(
-        ["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
-        cwd=frontend, check=True, capture_output=True,
-    ).stdout
-    paths = []
-    for entry in output.decode().split("\0"):
-        if not entry:
-            continue
-        if len(entry) < 4 or any(flag in entry[:2] for flag in "RC"):
-            raise RuntimeError("Content publication does not accept renamed files")
-        path = entry[3:]
+    """Freeze may accept generated JSON, but never unrelated local modifications.
+
+    Every file that differs from the hydrated database snapshot, was added or was
+    removed counts as changed.
+    """
+    manifest = _hydrated_manifest(frontend)
+    present = set()
+    for current, directories, names in os.walk(frontend):
+        here = Path(current)
+        if any((here / name).is_symlink() for name in (*directories, *names)):
+            raise RuntimeError("Content publication does not accept symlinks")
+        present.update((here / name).relative_to(frontend).as_posix() for name in names)
+    present -= {BASELINE, BASELINE + ".tmp"}
+    paths = sorted(name for name in present | set(manifest)
+                   if name not in present or name not in manifest
+                   or hashlib.sha256((frontend / name).read_bytes()).hexdigest() != manifest[name]["digest"])
+    for path in paths:
         if not _owned(path):
             raise RuntimeError(f"Unrelated dirty file cannot enter content publication: {path}")
-        paths.append(path)
     return paths
 
 

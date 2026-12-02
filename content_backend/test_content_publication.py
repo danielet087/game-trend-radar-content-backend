@@ -1,17 +1,24 @@
-"""Frozen replay contracts exercised with local Git remotes and no source APIs."""
+"""Frozen replay contracts against a database like production's, with no source APIs."""
 from __future__ import annotations
 import copy
 from datetime import datetime, timezone
+import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from radar_core.publication import PublicationError, SubprocessGitRepository, publish_with_retry, snapshot_revision
+from radar_core.storage import data_home, documents, primary, primary_store
+from radar_core.storage.sql import SqliteClient, StorageError
+from radar_core.storage.workspace import BASELINE, DatabaseWorkspace, hydrate_directory
+from radar_backend.jobs import publish_content
+from radar_backend.jobs.prepare_state import FRONTEND
 from radar_backend.publication import catalog
 from radar_backend.publication.content_snapshot import (
     FrozenContentPublication, OWNED_PATHS, changed_paths, freeze_enrichment,
@@ -22,6 +29,9 @@ from radar_backend.state.json_documents import load_json, write_json
 from steam_player_modes import BROWSE_SOURCE
 
 CHECKED = "2020-01-01T00:00:00Z"
+SOURCE = FRONTEND + "@main"
+# A file another collector owns: content publications must leave it alone.
+OTHER_COLLECTOR = "data/another-collector.json"
 
 
 def record(appid, **changes):
@@ -38,76 +48,165 @@ def record(appid, **changes):
             "content_enriched_at": CHECKED, **changes}
 
 
-class LocalGitFixture(unittest.TestCase):
+def files_in(root):
+    return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*")
+            if path.is_file() and path.name != BASELINE}
+
+
+def commits(database):
+    """Everything a publication leaves in the database, for comparing two writers."""
+    head, files = primary_store.read_files(database, SOURCE)
+    operations = [(row["operation_id"], row["payload_revision"], row["change_manifest_json"],
+                   row["deleted_json"], row["delivery_target"], row["generation"])
+                  for row in database.execute("SELECT * FROM radar_operations ORDER BY generation")]
+    return (head["generation"], head["revision"], head["manifest_digest"]), files, operations
+
+
+class DatabaseFixture(unittest.TestCase):
+    """The frontend source in a database with Git projection off, as in production.
+
+    ``frontend`` is what prepare_state hydrates for collection; ``other`` stands for
+    another writer whose changes ``push`` commits; ``publish`` replays a frozen batch
+    through a fresh DatabaseWorkspace, as the publish jobs do.
+    """
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        self.remote, self.frontend, self.other = [self.root / name for name in ("remote.git", "frontend", "other")]
-        self.git(self.root, "init", "--bare", "--initial-branch=main", str(self.remote))
-        self.git(self.root, "clone", str(self.remote), str(self.frontend))
-        self.configure(self.frontend)
-        write_json(self.frontend / "data/excluded_appids.json", {"appids": []})
-        catalog.upsert_sharded(self.frontend / "data", record(101), "2099-01-01")
-        self.commit(self.frontend, "Initial catalog")
-        self.git(self.frontend, "push", "origin", "HEAD:main")
-        self.git(self.root, "clone", str(self.remote), str(self.other))
-        self.configure(self.other)
+        seed = self.root / "seed"
+        write_json(seed / "data/excluded_appids.json", {"appids": []})
+        catalog.upsert_sharded(seed / "data", record(101), "2099-01-01")
+        self.seed = {**files_in(seed), OTHER_COLLECTOR: b'{"owner": "another collector"}\n',
+                     data_home.FLAG: data_home.document(site="database", git_projection=False)}
+        self.database = self.database_with(self.seed)
+        patcher = patch.object(primary, "client", return_value=self.database)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.writes = itertools.count(1)
+        self.frontend, self.other = self.root / "frontend", self.root / "other"
+        self.reset(self.frontend)
+        self.reset(self.other)
 
-    def git(self, cwd, *args):
-        return subprocess.run(["git", *args], cwd=cwd, check=True, text=True,
-                              capture_output=True).stdout.strip()
+    def database_with(self, files):
+        database = SqliteClient()
+        self.addCleanup(database.close)
+        documents.initialize(database)
+        primary_store.bootstrap_primary(database, SOURCE, files, "a" * 40)
+        return database
 
-    def configure(self, cwd):
-        self.git(cwd, "config", "user.name", "Tests")
-        self.git(cwd, "config", "user.email", "tests@example.invalid")
+    def reset(self, directory):
+        """A fresh copy of the newest snapshot, as prepare_state hydrates one."""
+        shutil.rmtree(directory, ignore_errors=True)
+        return hydrate_directory(directory, FRONTEND)
 
-    def commit(self, cwd, message):
-        self.git(cwd, "add", "--all")
-        self.git(cwd, "commit", "-m", message)
+    def revision(self, directory=None):
+        """The database revision a folder was hydrated from (RADAR_INPUT_REVISION)."""
+        return load_json((directory or self.frontend) / BASELINE)["head"]["revision"]
+
+    def head(self):
+        return primary_store.read_files(self.database, SOURCE, [data_home.FLAG])[0]
+
+    def push(self, directory=None):
+        """Commit what changed in a hydrated folder on the newest snapshot, as another writer would."""
+        directory = directory or self.other
+        manifest = load_json(directory / BASELINE)["head"]["manifest"]
+        files = files_in(directory)
+        changed = {name: raw for name, raw in files.items()
+                   if name not in manifest or hashlib.sha256(raw).hexdigest() != manifest[name]["digest"]}
+        primary_store.publish_patch(self.database, SOURCE, base_generation=self.head()["generation"],
+                                    changed=changed, deleted=sorted(set(manifest) - set(files)),
+                                    operation_id=f"other-writer-{next(self.writes)}", projection_required=False)
+        self.reset(directory)
+
+    def remote_json(self, path):
+        return json.loads(primary_store.read_files(self.database, SOURCE, [path])[1][path])
+
+    def remote_paths(self, prefix):
+        return sorted(name for name in self.head()["manifest"] if name.startswith(prefix))
+
+    def last_operation_paths(self):
+        row = self.database.execute("SELECT change_manifest_json, deleted_json FROM radar_operations "
+                                    "WHERE source_id=? ORDER BY generation DESC LIMIT 1", (SOURCE,))[0]
+        return set(json.loads(row["change_manifest_json"])) | set(json.loads(row["deleted_json"]))
+
+    def published(self):
+        """A fresh copy of what the database now holds."""
+        folder = Path(tempfile.mkdtemp(prefix="published-", dir=self.root))
+        hydrate_directory(folder, FRONTEND)
+        return folder / "data"
+
+    def workspace(self, kind=DatabaseWorkspace):
+        """What the publish jobs use: a fresh folder for the newest snapshot."""
+        return kind(tempfile.mkdtemp(prefix="workspace-", dir=self.root), FRONTEND, disposable_workspace=True)
 
     def freeze(self, appid=123, *, event_action="", source_provenance=None, **changes):
         release = changes.get("release_start", "2099-01-01")
         catalog.upsert_sharded(self.frontend / "data", record(appid, **changes), release, force=True)
         return freeze_enrichment(self.frontend, appid=appid, followers=changes.get("followers", 6000),
-                                 event_release_date=release, force=False,
-                                 input_revision=self.git(self.frontend, "rev-parse", "HEAD"),
+                                 event_release_date=release, force=False, input_revision=self.revision(),
                                  event_action=event_action, source_provenance=source_provenance)
 
     def publish(self, frozen, repository=None, attempts=12):
         replay = FrozenContentPublication(frozen)
         receipt = publish_with_retry(
-            repository or SubprocessGitRepository(self.frontend, disposable_checkout=True), replay,
+            repository or self.workspace(), replay,
             paths=OWNED_PATHS, message="Frozen content", input_revision=frozen["input_revision"],
             payload_revision=replay.payload_revision, max_attempts=attempts,
         )
         return receipt, replay
 
-    def remote_json(self, path):
-        return json.loads(self.git(self.root, "--git-dir", str(self.remote), "show", f"main:{path}"))
+    def assert_same_commit_as_git(self, replay_class, frozen, paths):
+        """The Git publisher (before 2026-12-02) and the workspace write the same database commit."""
+        remote, code, checkout = self.root / "remote.git", self.root / "code", self.root / "checkout"
+
+        def git(cwd, *args):
+            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+                           cwd=cwd, check=True, capture_output=True)
+
+        # Like the frontend repository since 11-25: code only, the data lives in the database.
+        git(self.root, "init", "--bare", "--initial-branch=main", str(remote))
+        git(self.root, "init", "--initial-branch=main", str(code))
+        (code / "README.md").write_text("application code only\n")
+        git(code, "add", ".")
+        git(code, "commit", "-m", "initial")
+        git(code, "push", str(remote), "HEAD:main")
+        git(self.root, "clone", str(remote), str(checkout))
+        git_database = self.database_with(self.seed)
+
+        def publish(repository):
+            replay = replay_class(copy.deepcopy(frozen))
+            return publish_with_retry(repository, replay, paths=paths, message="Frozen batch",
+                                      input_revision=frozen["input_revision"],
+                                      payload_revision=replay.payload_revision, max_attempts=2)
+
+        through_git = publish(SubprocessGitRepository(
+            checkout, disposable_checkout=True, primary=primary.GitPrimary(SOURCE, git_database)))
+        through_database = publish(self.workspace())
+        self.assertTrue(through_database.changed)
+        self.assertEqual(through_git.to_dict(), through_database.to_dict())
+        self.assertEqual(commits(git_database), commits(self.database))
 
 
-class ContentPublicationTests(LocalGitFixture):
+class ContentPublicationTests(DatabaseFixture):
     def test_concurrent_appid_updates_replay_frozen_record_without_http(self):
         frozen = self.freeze()
         outer = self
 
-        class ConcurrentRepository(SubprocessGitRepository):
+        class ConcurrentWorkspace(DatabaseWorkspace):
             calls = 0
 
-            def push(self, expected_revision=None):
+            def stage_commit(self, paths, message):
                 self.calls += 1
                 if self.calls == 1:
                     catalog.upsert_sharded(outer.other / "data", record(456), "2099-01-01")
-                    outer.commit(outer.other, "Competing game")
-                    outer.git(outer.other, "push", "origin", "HEAD:main")
-                return super().push(expected_revision)
+                    outer.push()
+                return super().stage_commit(paths, message)
 
-        repository = ConcurrentRepository(self.frontend, disposable_checkout=True)
         with patch("requests.Session.get", side_effect=AssertionError("Publication made an HTTP source request")):
-            receipt, replay = self.publish(frozen, repository)
+            receipt, replay = self.publish(frozen, self.workspace(ConcurrentWorkspace))
         self.assertEqual(receipt.attempts, 2)
-        self.assertEqual(receipt.published_revision, self.git(self.root, "--git-dir", str(self.remote), "rev-parse", "main"))
+        self.assertEqual(receipt.published_revision, self.head()["manifest_digest"])
         self.assertEqual({row["appid"] for row in self.remote_json("data/catalog.json")["games"]}, {101, 123, 456})
         self.assertEqual(self.remote_json("data/calendar/2099-01.json")["count"], 3)
         self.assertEqual(self.remote_json("data/publication/steam_content.json")["payload_revision"], snapshot_revision(frozen))
@@ -116,30 +215,29 @@ class ContentPublicationTests(LocalGitFixture):
         origins = self.remote_json("data/" + ACTIVITY_ORIGINS_PATH)["events"]
         self.assertEqual([event["appid"] for event in origins], [123])
         self.assertEqual(origins[0]["at"], frozen["prepared_at"])
-        validate_snapshot(self.frontend / "data")
+        self.assertEqual(self.remote_json(OTHER_COLLECTOR), {"owner": "another collector"})
+        validate_snapshot(self.published())
 
-    def test_noop_still_requires_acknowledged_remote_push(self):
+    def test_a_repeated_batch_is_one_operation_and_endless_contention_fails(self):
         frozen = self.freeze()
-        self.publish(frozen)
-
-        class AcknowledgedRepository(SubprocessGitRepository):
-            calls = 0
-            def push(self, expected_revision=None):
-                self.calls += 1
-                return super().push(expected_revision)
-
-        repository = AcknowledgedRepository(self.frontend, disposable_checkout=True)
-        receipt, _ = self.publish(frozen, repository)
-        self.assertFalse(receipt.changed)
-        self.assertEqual(repository.calls, 1)
+        first, _ = self.publish(frozen)
+        again, _ = self.publish(frozen)
+        self.assertEqual((first.changed, again.changed), (True, False))
+        self.assertEqual(again.published_revision, first.published_revision)
         self.assertEqual(len(self.remote_json("data/" + ACTIVITY_ORIGINS_PATH)["events"]), 1)
+        outer = self
 
-        class RejectedRepository(SubprocessGitRepository):
-            def push(self, expected_revision=None):
-                return False
+        class ContendedWorkspace(DatabaseWorkspace):
+            def stage_commit(self, paths, message):
+                write_json(outer.other / OTHER_COLLECTOR, {"write": next(outer.writes)})
+                outer.push()
+                return super().stage_commit(paths, message)
 
-        with self.assertRaises(PublicationError):
-            self.publish(frozen, RejectedRepository(self.frontend, disposable_checkout=True), attempts=2)
+        before = self.head()["generation"]
+        with self.assertRaisesRegex(PublicationError, "after 2 attempts"):
+            self.publish(self.freeze(appid=456), self.workspace(ContendedWorkspace), attempts=2)
+        self.assertNotIn("data/games/456.json", self.remote_paths("data/games/"))
+        self.assertEqual(self.head()["generation"], before + 2)  # only the two competing writes
 
     def test_newer_followers_or_date_cannot_be_claimed_as_old_payload(self):
         for changes in (
@@ -147,24 +245,47 @@ class ContentPublicationTests(LocalGitFixture):
             {"release_start": "2099-02-02", "release_date_verified_at": "2021-01-01T00:00:00Z", "follower_checked_at": "2022-01-01T00:00:00Z"},
         ):
             with self.subTest(changes=changes):
-                self.git(self.frontend, "reset", "--hard", "origin/main")
-                # Restore the other clone to the current remote before the next race.
-                self.git(self.other, "fetch", "origin", "main")
-                self.git(self.other, "reset", "--hard", "origin/main")
+                self.reset(self.frontend)
+                self.reset(self.other)
                 frozen = self.freeze(follower_checked_at=None)
                 catalog.upsert_sharded(self.other / "data", record(123, **changes), "2099-01-01", force=True)
-                self.commit(self.other, "New official evidence")
-                self.git(self.other, "push", "origin", "HEAD:main")
-                previous = self.git(self.root, "--git-dir", str(self.remote), "rev-parse", "main")
+                self.push()
+                previous = self.head()["manifest_digest"]
                 with self.assertRaisesRegex(RuntimeError, "superseded"):
                     self.publish(frozen)
-                self.assertEqual(self.git(self.root, "--git-dir", str(self.remote), "rev-parse", "main"), previous)
+                self.assertEqual(self.head()["manifest_digest"], previous)
                 self.assertEqual(self.remote_json("data/games/123.json")["release_start"], changes.get("release_start", "2099-01-01"))
 
     def test_unknown_dirty_files_are_rejected_before_freezing(self):
         (self.frontend / "unexpected.txt").write_text("unrelated")
         with self.assertRaisesRegex(RuntimeError, "Unrelated dirty"):
             changed_paths(self.frontend)
+
+    def test_changes_are_measured_against_the_hydrated_database_snapshot(self):
+        with patch("subprocess.run", side_effect=AssertionError("no Git")):
+            self.assertEqual(changed_paths(self.frontend), [])
+            catalog.upsert_sharded(self.frontend / "data", record(456), "2099-01-01")
+            (self.frontend / "data/lists/released.json").unlink()
+            paths = changed_paths(self.frontend)
+        self.assertIn("data/games/456.json", paths)
+        self.assertIn("data/lists/released.json", paths)
+        self.assertNotIn("data/games/101.json", paths)
+        self.assertEqual(paths, sorted(paths))
+        for name, change in (("edited", lambda: write_json(self.other / OTHER_COLLECTOR, {"edited": True})),
+                             ("removed", lambda: (self.other / OTHER_COLLECTOR).unlink())):
+            with self.subTest(name=name):
+                self.reset(self.other)
+                change()
+                with self.assertRaisesRegex(RuntimeError, "Unrelated dirty file .*another-collector"):
+                    changed_paths(self.other)
+        self.reset(self.other)
+        (self.other / "data/games/999.json").symlink_to(self.other / "data/games/101.json")
+        with self.assertRaisesRegex(RuntimeError, "symlinks"):
+            changed_paths(self.other)
+        plain = self.root / "plain"
+        write_json(plain / "data/index.json", {})
+        with self.assertRaisesRegex(RuntimeError, "not hydrated"):
+            changed_paths(plain)
 
     def test_partial_reconciliation_keeps_frozen_failures_and_does_not_fetch(self):
         self.freeze()
@@ -176,7 +297,7 @@ class ContentPublicationTests(LocalGitFixture):
                   "failures": {"456": {"attempted_at": CHECKED, "retry_after": "2020-01-01T06:00:00Z", "reason": "429"}}}
         write_json(self.frontend / "data/content_refresh_status.json", status)
         frozen = freeze_reconciliation(self.frontend, master_path=master,
-                                       input_revision=self.git(self.frontend, "rev-parse", "HEAD"), source_revision="a" * 40)
+                                       input_revision=self.revision(), source_revision="a" * 40)
         untouched = copy.deepcopy(frozen)
         with patch("requests.Session.get", side_effect=AssertionError("No source request in replay")):
             receipt, replay = self.publish(frozen)
@@ -201,11 +322,10 @@ class ContentPublicationTests(LocalGitFixture):
                   "generated_at": CHECKED, "attempted": 1, "enriched": 1, "pending_count": 0}
         write_json(self.frontend / "data/content_refresh_status.json", status)
         frozen = freeze_reconciliation(self.frontend, master_path=master,
-                                       input_revision=self.git(self.frontend, "rev-parse", "HEAD"), source_revision="a" * 40)
+                                       input_revision=self.revision(), source_revision="a" * 40)
         catalog.upsert_sharded(self.other / "data", record(123, followers=7000,
                                follower_checked_at="2021-01-01T00:00:00Z"), "2099-01-01", force=True)
-        self.commit(self.other, "Newer Followers")
-        self.git(self.other, "push", "origin", "HEAD:main")
+        self.push()
         _, replay = self.publish(frozen)
         self.assertFalse(replay.result["complete"])
         self.assertEqual(replay.result["superseded_appids"], [123])
@@ -219,13 +339,12 @@ class ContentPublicationTests(LocalGitFixture):
                "generated_at": CHECKED, "attempted": 1, "enriched": 1}
         write_json(self.frontend / "data/content_refresh_status.json", old)
         frozen = freeze_reconciliation(self.frontend, master_path=master,
-                                       input_revision=self.git(self.frontend, "rev-parse", "HEAD"), source_revision="a" * 40)
+                                       input_revision=self.revision(), source_revision="a" * 40)
         latest = {**old, "generated_at": "2021-01-01T00:00:00Z", "attempted": 7, "enriched": 6,
                   "failures": {"456": {"attempted_at": "2021-01-01T00:00:00Z",
                                        "retry_after": "2021-01-01T06:00:00Z", "reason": "newer 429"}}}
         write_json(self.other / "data/content_refresh_status.json", latest)
-        self.commit(self.other, "Newer bounded reconciliation")
-        self.git(self.other, "push", "origin", "HEAD:main")
+        self.push()
         self.publish(frozen)
         result = self.remote_json("data/content_refresh_status.json")
         self.assertEqual(result["generated_at"], latest["generated_at"])
@@ -242,15 +361,14 @@ class ContentPublicationTests(LocalGitFixture):
                   "generated_at": CHECKED, "attempted": 0, "enriched": 0, "pending_count": 0}
         write_json(self.frontend / "data/content_refresh_status.json", status)
         self.publish(freeze_reconciliation(self.frontend, master_path=master,
-                                           input_revision=self.git(self.frontend, "rev-parse", "HEAD"), source_revision="a" * 40))
+                                           input_revision=self.revision(), source_revision="a" * 40))
         first = self.remote_json("data/content_refresh_status.json")
         index = self.remote_json("data/index.json")
-        self.git(self.frontend, "fetch", "origin", "main")
-        self.git(self.frontend, "reset", "--hard", "origin/main")
+        self.reset(self.frontend)
         later = "2021-01-01T00:00:00Z"
         write_json(self.frontend / "data/content_refresh_status.json", {**status, "generated_at": later})
         self.publish(freeze_reconciliation(self.frontend, master_path=master,
-                                           input_revision=self.git(self.frontend, "rev-parse", "HEAD"), source_revision="a" * 40))
+                                           input_revision=self.revision(), source_revision="a" * 40))
         self.assertEqual(self.remote_json("data/content_refresh_status.json"), {**first, "generated_at": later})
         # Other unchanged documents still keep their published times.
         self.assertEqual(self.remote_json("data/index.json"), index)
@@ -263,10 +381,9 @@ class ContentPublicationTests(LocalGitFixture):
                    {"complete": False, "failures": {}, "pending_enrichment": {"456": ["missing_record"]},
                     "generated_at": CHECKED, "attempted": 1, "enriched": 1})
         frozen = freeze_reconciliation(self.frontend, master_path=master,
-                                       input_revision=self.git(self.frontend, "rev-parse", "HEAD"), source_revision="a" * 40)
+                                       input_revision=self.revision(), source_revision="a" * 40)
         catalog.upsert_sharded(self.other / "data", record(456), "2099-01-01")
-        self.commit(self.other, "Other publisher supplies missing content")
-        self.git(self.other, "push", "origin", "HEAD:main")
+        self.push()
         _, replay = self.publish(frozen)
         self.assertTrue(replay.result["actual_catalog_complete"])
         self.assertEqual(replay.result["pending_count"], 0)
@@ -287,7 +404,7 @@ class ContentPublicationTests(LocalGitFixture):
         with patch("radar_backend.publication.content_snapshot.datetime", PrepareClock):
             frozen = freeze_enrichment(self.frontend, appid=123, followers=6000,
                                        event_release_date=incoming["release_start"], force=False,
-                                       input_revision=self.git(self.frontend, "rev-parse", "HEAD"))
+                                       input_revision=self.revision())
         outer = self
 
         class MidnightClock(datetime):
@@ -295,15 +412,17 @@ class ContentPublicationTests(LocalGitFixture):
             def now(cls, tz=None):
                 return after_midnight.astimezone(tz) if tz else after_midnight.replace(tzinfo=None)
 
-        class FirstPushRejectedRepository(SubprocessGitRepository):
+        class FirstCommitRacedWorkspace(DatabaseWorkspace):
             snapshots = []
-            def push(self, expected_revision=None):
-                self.snapshots.append(outer.git(self.root, "show", "HEAD:data/lists/upcoming.json"))
+            def stage_commit(self, paths, message):
+                self.snapshots.append((self.root / "data/lists/upcoming.json").read_text())
                 if len(self.snapshots) == 1:
-                    return False
-                return super().push(expected_revision)
+                    # Another collector commits first, so this attempt meets a newer generation.
+                    write_json(outer.other / OTHER_COLLECTOR, {"raced": True})
+                    outer.push()
+                return super().stage_commit(paths, message)
 
-        repository = FirstPushRejectedRepository(self.frontend, disposable_checkout=True)
+        repository = self.workspace(FirstCommitRacedWorkspace)
         with patch("radar_backend.publication.content_snapshot.datetime", MidnightClock), patch("radar_backend.publication.catalog.datetime", MidnightClock):
             receipt, _ = self.publish(frozen, repository)
         self.assertEqual(receipt.attempts, 2)
@@ -311,22 +430,35 @@ class ContentPublicationTests(LocalGitFixture):
         self.assertIn(123, self.remote_json("data/lists/upcoming.json")["appids"])
         self.assertNotIn(123, self.remote_json("data/lists/released.json")["appids"])
 
-    def test_cli_rejected_push_replaces_stale_success_receipt_with_failed_result(self):
-        frozen = self.freeze()
+    def run_cli(self, *argv):
+        with patch("sys.argv", ["publish_content", *argv]):
+            publish_content.main()
+
+    def test_cli_publishes_from_a_temporary_folder_without_git(self):
+        path, receipt_path, runner = self.root / "frozen.json", self.root / "receipt.json", self.root / "runner"
+        write_json(path, self.freeze())
+        runner.mkdir()
+        with patch.dict(os.environ, RUNNER_TEMP=str(runner)), \
+                patch("subprocess.run", side_effect=AssertionError("no Git")), \
+                patch("subprocess.Popen", side_effect=AssertionError("no Git")):
+            self.run_cli("publish", "--frozen", str(path), "--receipt", str(receipt_path))
+        report = load_json(receipt_path)
+        self.assertEqual(report["job_result"]["status"], "complete")
+        self.assertTrue(report["job_result"]["published"])
+        self.assertEqual(report["publication_receipt"]["published_revision"], self.head()["manifest_digest"])
+        self.assertEqual(self.remote_json("data/games/123.json")["appid"], 123)
+        self.assertEqual([row["delivery_target"] for row in self.database.execute(
+            "SELECT delivery_target FROM radar_operations WHERE source_id=? AND operation_id NOT LIKE 'other-%'",
+            (SOURCE,))], ["database_only"])
+        self.assertEqual(list(runner.iterdir()), [])
+
+    def test_cli_failed_commit_replaces_stale_success_receipt_with_failed_result(self):
         path, receipt_path = self.root / "frozen.json", self.root / "receipt.json"
-        write_json(path, frozen)
+        write_json(path, self.freeze())
         write_json(receipt_path, {"publication_receipt": {"published_revision": "fake-old-success"}})
-        hook = self.remote / "hooks/pre-receive"
-        hook.write_text("#!/bin/sh\nexit 1\n")
-        hook.chmod(0o755)
-        package = Path(__file__).resolve().parent
-        result = subprocess.run(
-            [sys.executable, "-m", "radar_backend.jobs.publish_content", "publish",
-             "--frontend", str(self.frontend), "--frozen", str(path), "--receipt", str(receipt_path)],
-            cwd=package.parent, env=dict(os.environ, PYTHONPATH=str(package)),
-            capture_output=True, text=True, timeout=30,
-        )
-        self.assertNotEqual(result.returncode, 0)
+        busy = StorageError("LEASE_BUSY", "The database is busy.")
+        with patch.object(DatabaseWorkspace, "stage_commit", side_effect=busy), self.assertRaises(StorageError):
+            self.run_cli("publish", "--frozen", str(path), "--receipt", str(receipt_path))
         receipt = load_json(receipt_path)
         self.assertNotIn("publication_receipt", receipt)
         self.assertEqual(receipt["job_result"]["status"], "failed")
@@ -337,15 +469,24 @@ class ContentPublicationTests(LocalGitFixture):
         path = self.root / "frozen.json"
         write_json(path, self.freeze())
         original = path.read_text()
-        package = Path(__file__).resolve().parent
-        result = subprocess.run(
-            [sys.executable, "-m", "radar_backend.jobs.publish_content", "publish",
-             "--frontend", str(self.frontend), "--frozen", str(path), "--receipt", str(path)],
-            cwd=package.parent, env=dict(os.environ, PYTHONPATH=str(package)),
-            capture_output=True, text=True, timeout=10,
-        )
-        self.assertNotEqual(result.returncode, 0)
+        with self.assertRaises(SystemExit):
+            self.run_cli("publish", "--frozen", str(path), "--receipt", str(path))
         self.assertEqual(path.read_text(), original)
+
+    def test_enrichment_writes_what_the_git_publisher_wrote(self):
+        self.assert_same_commit_as_git(FrozenContentPublication, self.freeze(), OWNED_PATHS)
+
+    def test_reconciliation_writes_what_the_git_publisher_wrote(self):
+        master = self.root / "master.json"
+        write_json(master, {"games": [record(101), record(456)]})
+        catalog.upsert_sharded(self.frontend / "data", record(456), "2099-01-01")
+        write_json(self.frontend / "data/content_refresh_status.json",
+                   {"complete": True, "failures": {}, "pending_enrichment": {}, "generated_at": CHECKED,
+                    "attempted": 1, "enriched": 1, "pending_count": 0})
+        frozen = freeze_reconciliation(self.frontend, master_path=master, input_revision=self.revision(),
+                                       source_revision="a" * 40)
+        self.assertEqual([row["appid"] for row in frozen["records"]], [456])
+        self.assert_same_commit_as_git(FrozenContentPublication, frozen, OWNED_PATHS)
 
     def test_present_corrupt_catalog_documents_fail_closed(self):
         for name in ("games/101.json", "calendar/2099-01.json", "index.json", "catalog.json", "lists/upcoming.json"):
@@ -402,8 +543,7 @@ class ContentPublicationTests(LocalGitFixture):
     def test_latest_adult_exclusion_stops_publishing_cached_record(self):
         frozen = self.freeze()
         write_json(self.other / "data/excluded_appids.json", {"appids": [123]})
-        self.commit(self.other, "Adult audit")
-        self.git(self.other, "push", "origin", "HEAD:main")
+        self.push()
         with self.assertRaisesRegex(RuntimeError, "adult audit"):
             self.publish(frozen)
         self.assertFalse((self.other / "data/games/123.json").exists())
@@ -430,17 +570,17 @@ class ContentPublicationTests(LocalGitFixture):
                 self.assertEqual(frozen, original)
                 self.assertEqual(replay.frozen["activity_origin"]["event_action"], action)
                 self.assertIn("data/" + ACTIVITY_ORIGINS_PATH, OWNED_PATHS)
-                committed = self.git(self.root, "--git-dir", str(self.remote), "show", "--format=", "--name-only", receipt.published_revision)
-                self.assertIn("data/" + ACTIVITY_ORIGINS_PATH, committed.splitlines())
-                self.assertIn(f"data/games/{200 + index}.json", committed.splitlines())
+                committed = self.last_operation_paths()
+                self.assertTrue(receipt.changed)
+                self.assertIn("data/" + ACTIVITY_ORIGINS_PATH, committed)
+                self.assertIn(f"data/games/{200 + index}.json", committed)
 
     def test_date_refresh_does_not_reuse_persistent_twitch_admission_as_reason(self):
         from test_twitch_steam_admission import proof
         initial = record(101, twitch_admission=proof(101), steam_type="game", release_end="2099-01-01",
                          release_time_utc="2099-01-01T00:00:00Z", release_timestamp_taipei_date="2099-01-01")
         catalog.upsert_sharded(self.frontend / "data", initial, "2099-01-01", force=True)
-        self.commit(self.frontend, "Existing Twitch admission")
-        self.git(self.frontend, "push", "origin", "HEAD:main")
+        self.push(self.frontend)
         frozen = self.freeze(appid=101, event_action="steam_game_refresh", twitch_admission=proof(101),
                              steam_type="game", release_start="2099-02-01", release_end="2099-02-01",
                              release_time_utc="2099-02-01T00:00:00Z", release_timestamp_taipei_date="2099-02-01",
@@ -456,10 +596,10 @@ class ContentPublicationTests(LocalGitFixture):
     def test_unrelated_metadata_change_and_completed_retry_do_not_create_events(self):
         frozen = self.freeze(appid=101, event_action="steam_game_refresh", name="A changed title")
         self.publish(frozen)
-        self.assertFalse((self.frontend / "data" / ACTIVITY_ORIGINS_PATH).exists())
+        self.assertNotIn("data/" + ACTIVITY_ORIGINS_PATH, self.remote_paths("data/publication/"))
         receipt, _ = self.publish(frozen)
         self.assertFalse(receipt.changed)
-        self.assertFalse((self.frontend / "data" / ACTIVITY_ORIGINS_PATH).exists())
+        self.assertNotIn("data/" + ACTIVITY_ORIGINS_PATH, self.remote_paths("data/publication/"))
 
     def test_corrupt_origin_history_and_relabelled_frozen_trigger_are_rejected(self):
         frozen = self.freeze(event_action="steam_game_qualified")
@@ -475,8 +615,7 @@ class ContentPublicationTests(LocalGitFixture):
         history = [{"id": f"existing-{index}", "appid": 9999, "type": "added", "date": "2099-01-01",
                     "update_reason": "steam_catalog_sync", "at": CHECKED} for index in range(1000)]
         write_json(self.other / "data" / ACTIVITY_ORIGINS_PATH, {"schema_version": 1, "events": history})
-        self.commit(self.other, "Existing attribution history")
-        self.git(self.other, "push", "origin", "HEAD:main")
+        self.push()
         frozen = self.freeze(event_action="steam_game_qualified")
         self.publish(frozen)
         events = self.remote_json("data/" + ACTIVITY_ORIGINS_PATH)["events"]
@@ -489,15 +628,15 @@ class ContentPublicationTests(LocalGitFixture):
 
 
 class WorkflowPublicationTests(unittest.TestCase):
-    def test_publication_commands_use_write_auth_and_fixed_attempts_in_job(self):
+    def test_publication_commands_need_only_the_database_and_fixed_attempts_in_job(self):
         root = Path(__file__).resolve().parents[1]
         for workflow in ("steam-content-enrichment-dispatch.yml", "steam-catalog-reconcile.yml"):
             text = (root / ".github/workflows" / workflow).read_text()
             publish = text.split("      - name: Publish frozen", 1)[1].split("      - name:", 1)[0]
-            self.assertIn("GH_TOKEN: ${{ secrets.FRONTEND_REPO_TOKEN }}", publish)
+            self.assertNotIn("GH_TOKEN", publish)
+            self.assertNotIn("--frontend", publish)
             self.assertIn("-m radar_backend.jobs.publish_content publish", publish)
             self.assertNotIn("for attempt", text)
-            self.assertNotIn("git -C frontend reset", text)
         reconcile = (root / ".github/workflows/steam-catalog-reconcile.yml").read_text()
         self.assertEqual(reconcile.count("python -u content_backend/reconcile_catalog.py"), 1)
         summary = reconcile.split("      - name: Report acknowledged publication", 1)[1]
@@ -518,6 +657,20 @@ class WorkflowPublicationTests(unittest.TestCase):
         self.assertIn('--discovery-source "$DISCOVERY_SOURCE"', freeze)
         self.assertIn('--source-workflow "$SOURCE_WORKFLOW"', freeze)
         self.assertNotIn("--event-action", publish)
+
+    def test_no_workflow_clones_pushes_or_reads_the_retired_switches(self):
+        root = Path(__file__).resolve().parents[1]
+        for path in sorted((root / ".github/workflows").glob("*.yml")):
+            text = path.read_text()
+            with self.subTest(workflow=path.name):
+                for retired in ("FRONTEND_REPO_TOKEN", "RADAR_DATABASE_PRIMARY", "RADAR_DATABASE_MIGRATION_PAUSE",
+                                "repo clone", "git clone", "git -C", "gh auth setup-git"):
+                    self.assertNotIn(retired, text)
+                # Offline tests run beside the job's database credentials but never use them.
+                for step in text.split("      - name: ")[1:]:
+                    if "unittest discover" in step and "TURSO_DATABASE_URL" in text:
+                        self.assertIn("TURSO_DATABASE_URL: ''", step)
+                        self.assertIn("TURSO_AUTH_TOKEN: ''", step)
 
 
 if __name__ == "__main__":

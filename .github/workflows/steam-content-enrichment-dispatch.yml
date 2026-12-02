@@ -31,11 +31,9 @@ concurrency:
 
 jobs:
   enrich-and-publish:
-    if: vars.RADAR_DATABASE_MIGRATION_PAUSE != '1'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     env:
-      RADAR_DATABASE_PRIMARY: ${{ vars.RADAR_DATABASE_PRIMARY || '0' }}
       TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
       TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
       APPID: ${{ github.event.client_payload.appid || inputs.appid }}
@@ -75,22 +73,12 @@ jobs:
 
       - name: Run offline content tests
         env:
-          RADAR_DATABASE_PRIMARY: '0'
+          # The offline tests use their own SQLite databases, never the production one.
+          TURSO_DATABASE_URL: ''
+          TURSO_AUTH_TOKEN: ''
         run: |
           python -m py_compile content_backend/enrich_game.py
           PYTHONPATH=content_backend python -m unittest discover -s content_backend -p "test_*.py" -q
-
-      - name: Checkout public frontend with write token
-        env:
-          GH_TOKEN: ${{ secrets.FRONTEND_REPO_TOKEN }}
-        run: |
-          set -euo pipefail
-          if [ -z "${GH_TOKEN:-}" ]; then
-            echo "::error::FRONTEND_REPO_TOKEN is missing"
-            exit 1
-          fi
-          gh auth setup-git
-          gh repo clone danielet087/game-trend-radar frontend -- --depth 1
 
       - name: Load authoritative database inputs and establish collection baseline
         run: PYTHONPATH=content_backend python -m radar_backend.jobs.prepare_state --frontend frontend
@@ -133,11 +121,9 @@ jobs:
             --output "$RUNNER_TEMP/steam-content-batch.json"
 
       - name: Publish frozen content against latest frontend
-        env:
-          GH_TOKEN: ${{ secrets.FRONTEND_REPO_TOKEN }}
         run: |
           PYTHONPATH=content_backend python -m radar_backend.jobs.publish_content publish \
-            --frontend frontend --frozen "$RUNNER_TEMP/steam-content-batch.json" \
+            --frozen "$RUNNER_TEMP/steam-content-batch.json" \
             --receipt "$RUNNER_TEMP/steam-content-publication.json"
 
       - name: Preserve publication receipt

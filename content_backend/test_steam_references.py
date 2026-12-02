@@ -13,8 +13,8 @@ from radar_backend.domain.steam_references import (MINIMUM_TIME, console_links, 
 from radar_backend.publication import catalog
 from radar_backend.publication.media_snapshot import FrozenMediaPublication, OWNED_PATHS, freeze
 from radar_backend.state.json_documents import load_json, write_json
-from radar_core.publication import SubprocessGitRepository, publish_with_retry
-from test_content_publication import LocalGitFixture, record
+from radar_core.publication import publish_with_retry
+from test_content_publication import DatabaseFixture, record
 from test_steam_media import item as media_item
 
 NOW = datetime(2026, 11, 19, 2, 0, tzinfo=timezone.utc)
@@ -316,24 +316,23 @@ class RefreshTests(ReferenceData):
         self.assertEqual(result["removed_appids"], [500])
 
 
-class ReferencePublicationTests(LocalGitFixture):
+class ReferencePublicationTests(DatabaseFixture):
     def setUp(self):
         super().setUp()
         self.games = [console(1, "Kingdom Hearts III", store(500))]
         write_json(self.frontend / "data/nintendo_upcoming.json", {"schema_version": 1, "games": self.games})
-        self.commit(self.frontend, "Console catalog")
-        self.git(self.frontend, "push", "origin", "HEAD:main")
-        self.git(self.other, "pull", "--ff-only", "origin", "main")
+        self.push(self.frontend)
+        self.reset(self.other)
 
     def prepare(self):
         data = self.frontend / "data"
         cli.refresh(data, client=FakeClient({500: browse(500, "KINGDOM HEARTS III + Re Mind (DLC)")}))
         refresh_media.refresh(data, fetch=lambda appids, *_: {str(appid): media_item(appid) for appid in appids})
-        return freeze(self.frontend, input_revision=self.git(self.frontend, "rev-parse", "HEAD"))
+        return freeze(self.frontend, input_revision=self.revision())
 
     def publish(self, frozen):
         replay = FrozenMediaPublication(frozen)
-        publish_with_retry(SubprocessGitRepository(self.frontend, disposable_checkout=True), replay,
+        publish_with_retry(self.workspace(), replay,
                            paths=OWNED_PATHS, message="Media", input_revision=frozen["input_revision"],
                            payload_revision=replay.payload_revision, max_attempts=3)
         return replay
@@ -349,14 +348,12 @@ class ReferencePublicationTests(LocalGitFixture):
     def test_a_console_game_removed_meanwhile_takes_its_reference_and_media_along(self):
         frozen = self.prepare()
         write_json(self.other / "data/nintendo_upcoming.json", {"schema_version": 1, "games": []})
-        self.commit(self.other, "Console game left the public catalog")
-        self.git(self.other, "push", "origin", "HEAD:main")
+        self.push()
         replay = self.publish(frozen)
         self.assertEqual(self.remote_json("data/steam_references.json")["games"], [])
         self.assertEqual(self.remote_json("data/steam_reference_status.json")["checkpoints"], {})
         self.assertIn(500, replay.result["superseded_appids"])
-        listing = self.git(self.root, "--git-dir", str(self.remote), "ls-tree", "-r", "--name-only", "main", "data/media")
-        self.assertEqual(listing, "data/media/101.json")
+        self.assertEqual(self.remote_paths("data/media/"), ["data/media/101.json"])
 
     def test_malformed_frozen_references_are_rejected(self):
         frozen = self.prepare()
