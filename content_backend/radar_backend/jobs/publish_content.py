@@ -1,12 +1,15 @@
-"""Freeze once, then replay local JSON through the shared Git publication port."""
+"""Freeze once, then replay the frozen JSON into the database's newest snapshot."""
 from __future__ import annotations
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import tempfile
 
 from radar_core.jobs import JobResult, JobStatus
-from radar_core.publication import SubprocessGitRepository, publish_with_retry
+from radar_core.publication import publish_with_retry
+from radar_backend.jobs.prepare_state import FRONTEND
 from radar_backend.publication.content_snapshot import (
     FrozenContentPublication, OWNED_PATHS, freeze_enrichment, freeze_reconciliation,
     load_json, strict_catalog, PROVENANCE_FIELDS,
@@ -20,6 +23,19 @@ def _revision(frontend: Path) -> str:
     if not revision:
         raise RuntimeError("Primary inputs must be hydrated before collection")
     return revision
+
+
+@contextmanager
+def frontend_workspace():
+    """A temporary folder that receives the frontend source's newest database snapshot.
+
+    Each attempt replays the frozen batch there and commits the owned changes with a
+    generation check; nothing is cloned or pushed, so no GitHub token is needed.
+    """
+    from radar_core.storage.workspace import DatabaseWorkspace
+    with tempfile.TemporaryDirectory(prefix="radar-content-publish.",
+                                     dir=os.environ.get("RUNNER_TEMP") or None) as folder:
+        yield DatabaseWorkspace(folder, FRONTEND, disposable_workspace=True)
 
 
 def main() -> None:
@@ -43,7 +59,6 @@ def main() -> None:
         command.add_argument("--frontend", type=Path, required=True)
         command.add_argument("--output", type=Path, required=True)
     publish = sub.add_parser("publish")
-    publish.add_argument("--frontend", type=Path, required=True)
     publish.add_argument("--frozen", type=Path, required=True)
     publish.add_argument("--receipt", type=Path, required=True)
     publish.add_argument("--target-slot")
@@ -67,25 +82,21 @@ def main() -> None:
                                        input_revision=_revision(args.frontend), source_revision=args.source_revision)
         write_json(args.output, frozen)
         return
-    frontend_root = args.frontend.resolve()
-    receipt_path, frozen_path = args.receipt.resolve(), args.frozen.resolve()
-    if receipt_path == frozen_path:
+    if args.receipt.resolve() == args.frozen.resolve():
         raise SystemExit("Publication receipt must not overwrite the frozen batch")
-    if frontend_root in receipt_path.parents or frontend_root in frozen_path.parents:
-        raise SystemExit("Frozen inputs and receipt must remain outside the disposable frontend checkout")
     args.receipt.unlink(missing_ok=True)
     frozen = load_json(args.frozen)
     replay = FrozenContentPublication(frozen)
-    repository = SubprocessGitRepository(args.frontend, disposable_checkout=True)
     kind = frozen["kind"]
     try:
-        receipt = publish_with_retry(
-            repository, replay, paths=OWNED_PATHS,
-            message=(f"data: enrich Steam AppID shard {frozen['records'][0]['appid']} [skip ci]"
-                     if kind == "enrichment" else "data: reconcile qualified Steam catalog [skip ci]"),
-            input_revision=frozen["input_revision"], payload_revision=replay.payload_revision,
-            max_attempts=12 if kind == "enrichment" else 8,
-        )
+        with frontend_workspace() as repository:
+            receipt = publish_with_retry(
+                repository, replay, paths=OWNED_PATHS,
+                message=(f"data: enrich Steam AppID shard {frozen['records'][0]['appid']}"
+                         if kind == "enrichment" else "data: reconcile qualified Steam catalog"),
+                input_revision=frozen["input_revision"], payload_revision=replay.payload_revision,
+                max_attempts=12 if kind == "enrichment" else 8,
+            )
     except Exception:
         failure = JobResult(job="steam_content_enrichment" if kind == "enrichment" else "steam_catalog_reconcile",
                             status=JobStatus.FAILED, reason="Content publication was not acknowledged",

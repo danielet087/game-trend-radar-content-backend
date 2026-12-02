@@ -4,14 +4,15 @@ Event-driven Steam metadata enrichment backend.
 
 ## Primary storage
 
-With the repository variable `RADAR_DATABASE_PRIMARY=1`, production jobs read
-their catalog, checkpoints and source evidence from Turso. Disposable JSON files
-are materialized from an acknowledged database snapshot before collection.
-Publication replays frozen evidence against the latest primary generation and
-commits it with compare-and-swap before updating the static Git projection.
-Database errors never fall back to Git data. The browser reads the projection
-and receives no database write credentials. `RADAR_DATABASE_MIGRATION_PAUSE=1`
-pauses production jobs during the initial import and activation.
+Production jobs read their catalog, checkpoints and source evidence from Turso;
+Git holds code only. `prepare_state` writes the newest database snapshot into a
+plain folder (radar-core's `hydrate_directory`), collection changes files there,
+and freezing compares them with that snapshot. Publication replays the frozen
+evidence in a fresh temporary folder holding the newest snapshot (radar-core's
+`DatabaseWorkspace`) and commits it with compare-and-swap; nothing is cloned or
+pushed, so the jobs need only the Turso credentials. Database errors never fall
+back to other data. The site is built from the database; the browser receives
+no database write credentials.
 
 Twitch admissions keep immutable source evidence: new database revisions and
 previously imported Git revisions are resolved by the primary store, followed

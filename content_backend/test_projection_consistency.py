@@ -5,13 +5,16 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import public_catalog as legacy
-from radar_core.publication import SubprocessGitRepository, publish_with_retry
+from radar_core.publication import publish_with_retry
+from radar_core.storage import data_home, documents, primary, primary_store
+from radar_core.storage.sql import SqliteClient
+from radar_core.storage.workspace import BASELINE, DatabaseWorkspace, hydrate_directory
+from radar_backend.jobs.prepare_state import FRONTEND
 from radar_backend.adapters import catalog_projection as canonical
 from radar_backend.domain.catalog_projection import FIELDS, RETIRED_FIELDS, catalog_payload, catalog_revision
 from radar_backend.publication import catalog
@@ -198,21 +201,19 @@ class ProjectionConsistencyTests(unittest.TestCase):
         self.assertEqual({p: p.read_bytes() for p in before}, before)
         content_snapshot.validate_snapshot(self.data, now=NOW)
 
-    def git(self, cwd, *args):
-        return subprocess.check_output(["git", *args], cwd=cwd, text=True,
-                                       stderr=subprocess.DEVNULL).strip()
-
     def test_captured_refresh_repairs_freezes_and_publishes_then_acknowledges_noop(self):
         self.seed_steam_refresh()
-        frontend, remote = self.data.parent, self.root / "remote.git"
-        self.git(self.root, "init", "--bare", "--initial-branch=main", str(remote))
-        self.git(frontend, "init", "--initial-branch=main")
-        self.git(frontend, "config", "user.name", "Projection repair tests")
-        self.git(frontend, "config", "user.email", "tests@example.invalid")
-        self.git(frontend, "remote", "add", "origin", str(remote))
-        self.git(frontend, "add", ".")
-        self.git(frontend, "commit", "-m", "Real Steam projection fixture")
-        self.git(frontend, "push", "origin", "HEAD:main")
+        frontend, source = self.data.parent, FRONTEND + "@main"
+        database = SqliteClient()
+        self.addCleanup(database.close)
+        documents.initialize(database)
+        seed = {path.relative_to(frontend).as_posix(): path.read_bytes() for path in frontend.rglob("*") if path.is_file()}
+        seed[data_home.FLAG] = data_home.document(site="database", git_projection=False)
+        primary_store.bootstrap_primary(database, source, seed, "a" * 40)
+        client = patch.object(primary, "client", return_value=database)
+        client.start()
+        self.addCleanup(client.stop)
+        hydrate_directory(frontend, FRONTEND)
         original_detail = (self.data / "games/9902011.json").read_bytes()
         self.assertTrue(catalog.upsert_sharded(self.data, REFRESHED_RECORD,
                                              REFRESHED_RECORD["release_start"],
@@ -227,34 +228,31 @@ class ProjectionConsistencyTests(unittest.TestCase):
             frozen = content_snapshot.freeze_enrichment(
                 frontend, appid=9902011, followers=6000,
                 event_release_date="2026-11-01", force=False,
-                input_revision=self.git(frontend, "rev-parse", "HEAD"))
+                input_revision=load_json(frontend / BASELINE)["head"]["revision"])
         unchanged = copy.deepcopy(frozen)
         replay = content_snapshot.FrozenContentPublication(frozen)
 
-        class CountingRepository(SubprocessGitRepository):
-            pushes = 0
-            def push(self, expected_revision=None):
-                self.pushes += 1
-                return super().push(expected_revision)
+        def publish():
+            with tempfile.TemporaryDirectory(dir=self.root) as folder:
+                return publish_with_retry(
+                    DatabaseWorkspace(folder, FRONTEND, disposable_workspace=True), replay,
+                    paths=content_snapshot.OWNED_PATHS, message="Repair browser projection",
+                    input_revision=frozen["input_revision"], payload_revision=replay.payload_revision,
+                    max_attempts=2)
 
-        repo = CountingRepository(frontend, disposable_checkout=True)
-        kwargs = dict(paths=content_snapshot.OWNED_PATHS, message="Repair browser projection",
-                      input_revision=frozen["input_revision"],
-                      payload_revision=replay.payload_revision, max_attempts=2)
-        receipt = publish_with_retry(repo, replay, **kwargs)
+        receipt = publish()
         self.assertTrue(receipt.changed)
-        self.assertEqual(receipt.published_revision,
-                         self.git(self.root, "--git-dir", str(remote), "rev-parse", "main"))
-        self.assertEqual((self.data / "games/9902011.json").read_bytes(), original_detail)
-        content_snapshot.validate_snapshot(self.data, now=NOW)
+        head, published = primary_store.read_files(database, source)
+        self.assertEqual(receipt.published_revision, head["manifest_digest"])
+        self.assertEqual(published["data/games/9902011.json"], original_detail)
+        check = self.root / "published"
+        hydrate_directory(check, FRONTEND)
+        content_snapshot.validate_snapshot(check / "data", now=NOW)
         self.assertEqual(frozen, unchanged)
-        published = {p.relative_to(self.data): p.read_bytes() for p in self.data.rglob("*.json")}
-        second = publish_with_retry(repo, replay, **kwargs)
+        second = publish()
         self.assertFalse(second.changed)
-        self.assertEqual(repo.pushes, 2)
-        self.assertEqual({p.relative_to(self.data): p.read_bytes() for p in self.data.rglob("*.json")},
-                         published)
-
+        self.assertEqual(second.published_revision, receipt.published_revision)
+        self.assertEqual(primary_store.read_files(database, source)[1], published)
 
 if __name__ == "__main__":
     unittest.main()

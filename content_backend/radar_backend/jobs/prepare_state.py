@@ -1,4 +1,4 @@
-"""Hydrate disposable collection inputs from the primary database snapshot."""
+"""Write the collection inputs into plain folders from the primary database snapshot."""
 from __future__ import annotations
 
 import argparse
@@ -11,11 +11,14 @@ BACKEND = "danielet087/game-trend-radar-backend"
 MASTER = "data/steam_upcoming_master.json"
 
 
-def prepare(frontend, *, backend=None, storage=None):
+def prepare(frontend, *, backend=None, storage=None, hydrate=None):
     # The database is the only source since 2026-10-16; there is no Git mode to fall back to.
+    # The folder records the snapshot it received, so freezing can tell what collection changed.
     if storage is None:
         from radar_core.storage import primary as storage
-    head = storage.hydrate(frontend, FRONTEND, clean_baseline=True)
+    if hydrate is None:
+        from radar_core.storage.workspace import hydrate_directory as hydrate
+    head = hydrate(frontend, FRONTEND)
     result = {"frontend_revision": head["revision"], "frontend_generation": head["generation"]}
     if backend is not None:
         master_head, files = storage.read_files(BACKEND, [MASTER])

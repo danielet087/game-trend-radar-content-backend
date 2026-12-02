@@ -5,7 +5,10 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
+from radar_core.storage import data_home, documents, primary, primary_store
+from radar_core.storage.sql import SqliteClient
 from radar_backend.jobs.prepare_state import prepare, FRONTEND, BACKEND, MASTER
+from radar_backend.publication.content_snapshot import changed_paths
 from radar_backend.jobs.validate_content_event import validate_event, EVIDENCE_PATHS
 from radar_backend.jobs.publish_content import _revision
 from test_twitch_steam_admission import proof
@@ -25,25 +28,49 @@ def evidence(admission):
 
 
 class PrimaryInputTests(unittest.TestCase):
-    def test_primary_hydrates_clean_baseline_and_authoritative_master(self):
+    def test_primary_hydrates_inputs_and_authoritative_master(self):
         store = Mock()
-        store.hydrate.return_value = {"revision": "database-front", "generation": 8}
+        hydrate = Mock(return_value={"revision": "database-front", "generation": 8})
         raw = b'{"games":[{"appid":12}],"extra":"preserved"}'
         store.read_files.return_value = ({"revision": "database-master"}, {MASTER: raw})
         with tempfile.TemporaryDirectory() as folder:
             base = Path(folder)
-            result = prepare(base / "frontend", backend=base / "backend", storage=store)
+            result = prepare(base / "frontend", backend=base / "backend", storage=store, hydrate=hydrate)
             self.assertEqual((base / "backend" / MASTER).read_bytes(), raw)
-            self.assertEqual(result["master_revision"], "database-master")
-            store.hydrate.assert_called_once_with(base / "frontend", FRONTEND, clean_baseline=True)
+            self.assertEqual(result, {"frontend_revision": "database-front", "frontend_generation": 8,
+                                      "master_revision": "database-master"})
+            hydrate.assert_called_once_with(base / "frontend", FRONTEND)
             store.read_files.assert_called_once_with(BACKEND, [MASTER])
 
     def test_a_database_failure_stops_preparation(self):
         store = Mock()
-        store.hydrate.side_effect = RuntimeError("database unavailable")
+        hydrate = Mock(side_effect=RuntimeError("database unavailable"))
         with self.assertRaises(RuntimeError):
-            prepare(Path("frontend"), backend=Path("backend"), storage=store)
+            prepare(Path("frontend"), backend=Path("backend"), storage=store, hydrate=hydrate)
         store.read_files.assert_not_called()
+
+    def test_inputs_land_in_plain_folders_without_git(self):
+        database = SqliteClient()
+        self.addCleanup(database.close)
+        documents.initialize(database)
+        index = b'{"game_count": 0, "months": []}\n'
+        master = b'{"games": [{"appid": 12}]}\n'
+        primary_store.bootstrap_primary(database, FRONTEND + "@main", {
+            "data/index.json": index, data_home.FLAG: data_home.document(site="database", git_projection=False),
+        }, "a" * 40)
+        primary_store.bootstrap_primary(database, BACKEND + "@main", {MASTER: master}, "b" * 40)
+        with tempfile.TemporaryDirectory() as folder, patch.object(primary, "client", return_value=database), \
+                patch("subprocess.run", side_effect=AssertionError("no Git")):
+            base = Path(folder)
+            result = prepare(base / "frontend", backend=base / "backend")
+            head = primary_store.read_files(database, FRONTEND + "@main", ["data/index.json"])[0]
+            self.assertEqual((result["frontend_revision"], result["frontend_generation"]),
+                             (head["revision"], head["generation"]))
+            self.assertEqual((base / "frontend/data/index.json").read_bytes(), index)
+            self.assertEqual((base / "backend" / MASTER).read_bytes(), master)
+            self.assertFalse((base / "frontend/.git").exists())
+            # Freezing measures collection's changes against exactly this snapshot.
+            self.assertEqual(changed_paths(base / "frontend"), [])
 
     def test_source_revision_is_database_input_and_missing_hydration_fails(self):
         with patch.dict(os.environ, {"RADAR_INPUT_REVISION": "database-revision"}):

@@ -13,7 +13,7 @@
 | `publication/catalog.py` | 單款／月份 shard、排除清單、公開索引、清單及舊格式對帳 |
 | `publication/content_snapshot.py` | 嚴格前置讀取、凍結已驗證記錄／對帳批次、重播最新 catalog、整套快照驗證及版本 manifest |
 | `jobs/enrich_content.py`、`jobs/reconcile_content.py` | 解析 CLI、驗證參數、執行用例與輸出原報告 |
-| `jobs/publish_content.py` | 固定來源版本，呼叫共用 Git 發布 adapter，僅收到 push 確認後產生成功收據 |
+| `jobs/publish_content.py` | 固定來源版本，在暫存資料夾以 radar-core `DatabaseWorkspace` 發布，僅收到資料庫寫入確認後產生成功收據（2026-12-02 前是 Git 發布 adapter） |
 | `bootstrap.py` | 生產組裝：具體 HTTP、翻繁／描述來源、分類規則、時鐘、JSON、存在性與發布端口 |
 
 既有 `enrich_game.py`、`reconcile_catalog.py` 提供相容函數及 CLI。舊測試對 `enrich_game.browse_one`、`reconcile_catalog.build_record` 等入口的替換，會在呼叫時注入到用例，因此維持同一份實作；新套件不反向匯入舊入口，也不以 `sys.modules` 建立別名。
@@ -96,3 +96,10 @@ Publication 的 shard 掃描與 state 的 JSON 存取屬外層發布／保存責
 本批新增純 `catalog_matches`，核對 version、count、revision、完整 games 與 JSON 值型別；generated_at 不參與 no-op 判定，合法相同輸出保持原 bytes／mtime。State writer 在同 revision 但實際 payload 不符時重寫；`_shard_in_sync` 同時檢查全投影、index revision 與 path，讓原既有修復分支恢復一致資料。不重新查 HTTP，不修改 accepted shard 或更新資格證據；兩個 producer 的 FIELDS、完整 rows hash、v3 schema、JSON 格式與 strict gate 保持。
 
 新增七項真回歸與更正一項原先只信任 revision 的錯誤測試政策；修後完整 suite 為 348 項。跨 consumer 真 Steam timestamp-only refresh → Content no-force repair → freeze → 本機 bare Git publish → 重複 no-op 已通過，並核對原 shard bytes、hash 與觀測時間保持。其他凍結、Git 有限重試、partial／superseded 與成功收據控制內容不變。驗收與相依 PR 合併順序記錄於 Steam repository 的 `docs/backend-acceptance.md`。
+
+## 2026-12-02：不經 Git 發布
+
+- `prepare_state` 用 radar-core 的 `hydrate_directory` 把前端來源的最新資料庫快照寫進一般資料夾（不再 clone 前端）；資料夾的 `.radar-workspace.json` 記下每個檔的摘要，凍結時 `changed_paths` 跟它比對，取代 `git status`。範圍外的改動、symlink、沒從資料庫寫入的資料夾一律拒絕。
+- 四支發布（簡介、影音、對帳、內容補完）在 `RUNNER_TEMP` 的暫存資料夾用 `DatabaseWorkspace` 重播凍結批次，以世代檢查寫回；不 clone、不 push，不需要 `FRONTEND_REPO_TOKEN`。對帳也不再 clone 後端，主清單由 `prepare_state` 從資料庫寫入。
+- 測試改用 SQLite（前端來源關掉 Git 投影，跟正式一樣）；同一批凍結資料經舊的 Git 發布與新的工作目錄寫進資料庫的內容逐項相同（head、檔案、operation 紀錄、收據）。
+- workflow 拿掉 `RADAR_DATABASE_PRIMARY`、`RADAR_DATABASE_MIGRATION_PAUSE`；跑離線測試那一步清空 Turso 設定。
