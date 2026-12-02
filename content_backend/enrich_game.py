@@ -1,15 +1,11 @@
 """Compatibility API and CLI; content rules and use cases live in radar_backend."""
 from __future__ import annotations
 
-import argparse
 import json
 import logging
-import re
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urljoin, urlsplit
-from zoneinfo import ZoneInfo
 
 # The historical root-module CLI uses the same top-level helper imports as direct execution.
 if __package__ == "content_backend":
@@ -18,30 +14,18 @@ if __package__ == "content_backend":
 
 import requests
 from opencc import OpenCC
-from public_catalog import keep_newer_release, write_catalog_projection
+from public_catalog import keep_newer_release
 from localized_descriptions import description_fields, merge_description_fields
-from steam_taxonomy import TAG_LIST, parse_store_taxonomy, preserve_taxonomy
-from steam_player_modes import category_fields, has_verified_categories
-from twitch_steam_admission import (
-    TW_STORE_DATE_AUTHORITY, TW_STORE_DATE_PROVIDER, is_twitch_qualified,
-    normalize_twitch_admission, resolve_store_release_day,
-)
+from steam_taxonomy import preserve_taxonomy
+from steam_player_modes import has_verified_categories
+from twitch_steam_admission import is_twitch_qualified, normalize_twitch_admission
 
-LOG = logging.getLogger(__name__)
-
-
+# reconcile_catalog and the tests import several of these names from here.
 from radar_backend.adapters import steam_store as _store
 from radar_backend.application.enrichment import EnrichmentPorts, build_record as _build_record, refresh_player_categories as _refresh_categories
-from radar_backend.domain.content import (
-    STORE_BROWSE, APPDETAILS, STORE_PAGE, ASSET_BASE, TAIPEI, HAN,
-    ALLOWED_ASSET_HOSTS, LANG_IDS, OTHER_LANGUAGE_NAMES, SEXUAL_CONTENT_IDS, EXPLICIT_DESC,
-    is_explicit_sex_game, exact_store_display_date, valid_date,
-    steam_asset_url, read_support, official_chinese_title,
-    taxonomy_fields as _taxonomy_fields,
-)
+from radar_backend.domain.content import TAIPEI, valid_date, steam_asset_url, taxonomy_fields as _taxonomy_fields
 from radar_backend.publication.catalog import (
-    _update_month_file, _rebuild_small_indexes, _shard_in_sync,
-    excluded_public_appids, upsert_sharded,
+    _rebuild_small_indexes, _shard_in_sync, excluded_public_appids, upsert_sharded,
 )
 from radar_backend.state.json_documents import write_json as _write_json
 
