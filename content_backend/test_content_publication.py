@@ -7,6 +7,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -657,6 +658,18 @@ class WorkflowPublicationTests(unittest.TestCase):
         self.assertIn('--discovery-source "$DISCOVERY_SOURCE"', freeze)
         self.assertIn('--source-workflow "$SOURCE_WORKFLOW"', freeze)
         self.assertNotIn("--event-action", publish)
+
+    def test_every_failure_notice_names_a_step_that_exists(self):
+        # Without completion-step the notice records nothing (media, 11-19 to 12-02).
+        root = Path(__file__).resolve().parents[1]
+        for path in sorted((root / ".github/workflows").glob("*.yml")):
+            text = path.read_text()
+            for notice in text.split("scheduled-failure-notice@")[1:]:
+                with self.subTest(workflow=path.name):
+                    settings = notice.split("\n\n", 1)[0]
+                    step = re.search(r"completion-step: \"?([^\"\n]+)\"?", settings)
+                    self.assertIsNotNone(step)
+                    self.assertIn(f"- name: {step.group(1)}\n", text)
 
     def test_no_workflow_clones_pushes_or_reads_the_retired_switches(self):
         root = Path(__file__).resolve().parents[1]
