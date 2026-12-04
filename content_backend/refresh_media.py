@@ -5,9 +5,9 @@ python content_backend/refresh_media.py --data-dir /path/to/frontend/data
 Only data/media/, data/store_facts.json and the status file are written. A
 game gets a media file within one run of entering the catalog, is re-checked
 weekly, and loses its file when it leaves the catalog or is excluded. Price,
-CSRR rating, Steam Deck status and Advance Access are checked for every game on
-every run; for Advance Access the edition packages of coming-soon games are
-read as well.
+CSRR rating, Steam Deck status, Advance Access and demos are checked for every
+game on every run; for Advance Access the edition packages of coming-soon games
+are read as well, and a demo Steam newly lists is read once for when it went up.
 The Steam versions of console games (data/steam_references.json) are treated
 the same way, so their game pages are built on the Steam version too.
 """
@@ -25,8 +25,9 @@ from radar_backend.adapters.content_helpers import STORE_BROWSE, SteamRateLimit,
 from radar_backend.domain.steam_media import (MEDIA_DIR, RETRY_DELAY, SCHEMA_VERSION, STATUS_FILE, due_at,
                                               media_content, media_document, retry_pending, same_content,
                                               timestamp, valid_document)
-from radar_backend.domain.steam_store_facts import (FACTS_FILE, aware_time, coming_soon, edition_packages,
-                                                    facts_document, needs_publication, same_facts, store_facts)
+from radar_backend.domain.steam_store_facts import (FACTS_FILE, aware_time, coming_soon, demo_appid,
+                                                    edition_packages, facts_document, needs_publication,
+                                                    same_facts, store_facts)
 from radar_backend.domain.steam_store_facts import valid_document as valid_facts_document
 from radar_backend.domain.steam_references import REFERENCES_FILE
 from radar_backend.domain.steam_references import valid_document as valid_references_document
@@ -40,6 +41,7 @@ DATA_REQUEST = {"include_assets": True, "include_screenshots": True, "include_tr
 FACTS_REQUEST = {"include_ratings": True, "include_platforms": True, "include_all_purchase_options": True,
                  "include_release": True}
 PACKAGE_REQUEST = {"include_release": True}
+DEMO_REQUEST = {"include_release": True}
 
 
 def _browse(ids: list[dict], data_request: dict):
@@ -109,7 +111,8 @@ def refresh_store_facts(data_dir: Path, appids: list[int], now: datetime, fetch=
 
     Advance Access that has begun stays on record when Steam stops returning
     it, as it may after the full release; a start still to come is dropped
-    once Steam no longer lists it.
+    once Steam no longer lists it. A demo is read once, when Steam first lists
+    it with the game; one that cannot be read is tried again next run.
     """
     path = data_dir / FACTS_FILE
     try:
@@ -120,6 +123,7 @@ def refresh_store_facts(data_dir: Path, appids: list[int], now: datetime, fetch=
     old = (previous or {}).get("games", {})
     games, changed, failed, stop_reason = {}, [], [], ""
     package_count, package_failed = 0, []
+    demo_count, demo_failed = 0, []
     for offset in range(0, len(appids), BATCH_SIZE):
         batch = appids[offset:offset + BATCH_SIZE]
         items = {}
@@ -142,12 +146,25 @@ def refresh_store_facts(data_dir: Path, appids: list[int], now: datetime, fetch=
                 if isinstance(error, SteamRateLimit):
                     stop_reason = "steam_rate_limit"
                 found = None
+        # Demos Steam lists that the last run did not know (the time one went up does not change).
+        new_demos = sorted({demo for key, item in (items or {}).items() if isinstance(item, dict)
+                            for demo in [demo_appid(item)]
+                            if demo and ((old.get(key) or {}).get("demo") or {}).get("appid") != demo})
+        demos = None if new_demos else {}
+        if new_demos and not stop_reason:
+            try:
+                demos = fetch(new_demos, DEMO_REQUEST)
+                demo_count += len(new_demos)
+            except (RuntimeError, requests.RequestException, ValueError, TypeError) as error:
+                if isinstance(error, SteamRateLimit):
+                    stop_reason = "steam_rate_limit"
         for appid in batch:
             key = str(appid)
             item = (items or {}).get(key)
             try:
                 facts = (store_facts(appid, item, found if coming_soon(item) else None,
-                                     (old.get(key) or {}).get("early_access"))
+                                     (old.get(key) or {}).get("early_access"),
+                                     demos=demos, earlier_demo=(old.get(key) or {}).get("demo"))
                          if isinstance(item, dict) else None)
             except ValueError:
                 facts = None
@@ -160,6 +177,8 @@ def refresh_store_facts(data_dir: Path, appids: list[int], now: datetime, fetch=
             unchecked = found is None and coming_soon(item) and bool(edition_packages(item))
             if unchecked:
                 package_failed.append(appid)
+            if facts["demo"] is None and demo_appid(item) and demos is None:
+                demo_failed.append(appid)
             earlier = (old.get(key) or {}).get("advance_access")
             if facts["advance_access"] is None and earlier and (unchecked or aware_time(earlier["starts_at"]) <= now):
                 facts["advance_access"] = earlier
@@ -177,6 +196,8 @@ def refresh_store_facts(data_dir: Path, appids: list[int], now: datetime, fetch=
                                                 if (entry.get("early_access") or {}).get("active")),
             "facts_full_release_appids": sorted(int(key) for key, entry in games.items()
                                                 if (entry.get("early_access") or {}).get("full_release_at")),
+            "facts_demo_appids": sorted(int(key) for key, entry in games.items() if entry.get("demo")),
+            "facts_demo_count": demo_count, "facts_demo_failed_appids": demo_failed,
             "facts_publish": publish, "facts_stop_reason": stop_reason}
 
 

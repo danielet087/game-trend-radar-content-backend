@@ -1,4 +1,4 @@
-"""Taiwan Steam price, CSRR rating, Steam Deck status and Advance Access for every catalog game.
+"""Taiwan Steam price, CSRR rating, Steam Deck status, Advance Access and demos for every catalog game.
 
 One small file, data/store_facts.json, is checked on every media run (four
 times a day) for all games, unlike the weekly media files: prices change with
@@ -21,6 +21,12 @@ whether the game is still coming soon, and how the Store shows the date
 (release.coming_soon_display, e.g. "date_full" or "date_quarter"). The Steam
 backend compares it with the catalog four times a day, so a game moved after
 its date was last confirmed is caught at once.
+
+A demo is a free trial Steam lists with the game (related_items.demo_appid:
+Store Browse lists only demos that are out, sometimes twice). It is an app of
+its own; the time it went up on Steam is its release.steam_release_date, read
+once and kept while Steam lists the same demo. A game whose demo Steam no
+longer lists has none.
 """
 from __future__ import annotations
 
@@ -225,17 +231,46 @@ def release(item: dict) -> dict | None:
     return {"at": timestamp(at), "coming_soon": flag, "display": display if display in DISPLAYS else None}
 
 
-def store_facts(appid: int, item: dict, packages: dict | None = None, earlier: dict | None = None) -> dict:
+def demo_appid(item: object) -> int | None:
+    """The AppID of the demo Steam lists with the game, or None."""
+    related = item.get("related_items") if isinstance(item, dict) else None
+    ids = related.get("demo_appid") if isinstance(related, dict) else None
+    return next((value for value in ids if type(value) is int and value > 0), None) if isinstance(ids, list) else None
+
+
+def demo(item: dict, demos: dict | None, earlier: dict | None = None) -> dict | None:
+    """The game's demo, out on Steam: its AppID and when it went up.
+
+    ``demos`` maps a demo AppID string to its Store Browse item (None when
+    they could not be read). ``earlier`` is the game's last demo record, kept
+    while Steam lists the same demo: the time it went up does not change.
+    """
+    appid = demo_appid(item)
+    if appid is None:
+        return None
+    if earlier and _valid_demo(earlier) and earlier["appid"] == appid:
+        return earlier
+    row = (demos or {}).get(str(appid))
+    if not isinstance(row, dict) or row.get("appid") != appid or coming_soon(row):
+        return None
+    at = _instant(_release(row).get("steam_release_date"))
+    return {"appid": appid, "released_at": timestamp(at)} if at else None
+
+
+def store_facts(appid: int, item: dict, packages: dict | None = None, earlier: dict | None = None, *,
+                demos: dict | None = None, earlier_demo: dict | None = None) -> dict:
     """The page-facing facts from one Store Browse item (and its edition
-    packages); no timestamps. ``earlier`` is the game's last Early Access record."""
+    packages and demo); no timestamps. ``earlier`` is the game's last Early
+    Access record, ``earlier_demo`` its last demo record."""
     if not isinstance(item, dict) or item.get("appid") != appid:
         raise ValueError(f"Steam store item does not belong to AppID {appid}")
     return {"price": price(item), "rating": rating(item), "steam_deck": steam_deck(item),
             "advance_access": advance_access(item, packages),
-            "early_access": early_access(item, earlier), "release": release(item)}
+            "early_access": early_access(item, earlier), "release": release(item),
+            "demo": demo(item, demos, earlier_demo)}
 
 
-FACT_KEYS = ("price", "rating", "steam_deck", "advance_access", "early_access", "release")
+FACT_KEYS = ("price", "rating", "steam_deck", "advance_access", "early_access", "release", "demo")
 
 
 def same_facts(entry: object, facts: dict) -> bool:
@@ -303,6 +338,13 @@ def _valid_release(value: object) -> bool:
             and value["display"] in (None, *DISPLAYS))
 
 
+def _valid_demo(value: object) -> bool:
+    if value is None:
+        return True
+    return (isinstance(value, dict) and set(value) == {"appid", "released_at"}
+            and type(value["appid"]) is int and value["appid"] > 0 and aware_time(value["released_at"]) is not None)
+
+
 def valid_entry(entry: object) -> bool:
     if not isinstance(entry, dict) or aware_time(entry.get("checked_at")) is None:
         return False
@@ -316,7 +358,7 @@ def valid_entry(entry: object) -> bool:
             and entry.get("steam_deck") in (None, *DECK.values())
             and _valid_advance_access(entry.get("advance_access"))
             and _valid_early_access(entry.get("early_access"))
-            and _valid_release(entry.get("release")))
+            and _valid_release(entry.get("release")) and _valid_demo(entry.get("demo")))
 
 
 def valid_document(document: object) -> bool:

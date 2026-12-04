@@ -5,9 +5,9 @@ import tempfile
 import unittest
 
 import refresh_media as cli
-from radar_backend.domain.steam_store_facts import (advance_access, descriptors, early_access, facts_document,
-                                                    needs_publication, price, rating, release, steam_deck,
-                                                    store_facts, valid_document)
+from radar_backend.domain.steam_store_facts import (advance_access, demo, demo_appid, descriptors, early_access,
+                                                    facts_document, needs_publication, price, rating, release,
+                                                    steam_deck, store_facts, valid_document)
 from radar_backend.publication import catalog
 from radar_backend.publication.media_snapshot import freeze
 from radar_backend.state.json_documents import load_json, write_json
@@ -33,7 +33,8 @@ class StoreFactParsingTests(unittest.TestCase):
             "price": {"free": False, "final_cents": 44800, "original_cents": 56100, "discount_pct": 20,
                       "discount_ends_at": "2026-11-30T18:00:00Z"},
             "rating": {"code": "C15", "label": "輔15級", "descriptors": ["暴力", "不當言語"]},
-            "steam_deck": "verified", "advance_access": None, "early_access": None, "release": None})
+            "steam_deck": "verified", "advance_access": None, "early_access": None, "release": None,
+            "demo": None})
 
     def test_descriptors_normalize_chinese_english_split_and_joined_names(self):
         self.assertEqual(descriptors(["性,", "暴力,", "不當言語"]), ["性", "暴力", "不當言語"])
@@ -96,8 +97,16 @@ class StoreFactParsingTests(unittest.TestCase):
                        {**entry, "early_access": {"active": False, "started_at": "2026-12-01T17:00:00Z",
                                                   "full_release_at": "2026-11-01T17:00:00Z"}}):
             self.assertFalse(valid_document(facts_document({"123": broken}, "2026-11-19T02:00:00Z", "store")))
-        older = {key: value for key, value in entry.items() if key != "early_access"}
+        older = {key: value for key, value in entry.items() if key not in ("early_access", "demo")}
         self.assertTrue(valid_document(facts_document({"123": older}, "2026-11-19T02:00:00Z", "store")))
+        listed = {**entry, "demo": {"appid": 4517540, "released_at": "2026-12-01T01:00:00Z"}}
+        self.assertTrue(valid_document(facts_document({"123": listed}, "2026-11-19T02:00:00Z", "store")))
+        for broken in ({**entry, "demo": {"appid": "4517540", "released_at": "2026-12-01T01:00:00Z"}},
+                       {**entry, "demo": {"appid": 0, "released_at": "2026-12-01T01:00:00Z"}},
+                       {**entry, "demo": {"appid": 4517540, "released_at": "soon"}},
+                       {**entry, "demo": {"appid": 4517540}},
+                       {**entry, "demo": {"appid": 4517540, "released_at": "2026-12-01T01:00:00Z", "free": True}}):
+            self.assertFalse(valid_document(facts_document({"123": broken}, "2026-11-19T02:00:00Z", "store")))
         dated = {**entry, "release": {"at": "2026-12-04T17:00:00Z", "coming_soon": None, "display": None}}
         self.assertTrue(valid_document(facts_document({"123": dated}, "2026-11-19T02:00:00Z", "store")))
         for broken in ({**entry, "release": {"at": "soon", "coming_soon": True, "display": "date_full"}},
@@ -213,6 +222,52 @@ class ReleaseTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.assertIsNone(release(store_item(release={"steam_release_date": value})))
         self.assertIsNone(release(store_item()))
+
+
+DEMO_UP = 1796086800  # 2026-12-01T01:00:00Z, 09:00 in Taiwan
+
+
+def with_demo(appid=123, *demos, **changes):
+    return store_item(appid, related_items={"demo_appid": list(demos)}, **changes)
+
+
+def demo_item(appid, at=DEMO_UP, **release):
+    return {"appid": appid, "success": 1, "visible": True, "type": 1, "name": "Game Demo",
+            "release": {"steam_release_date": at, **release}}
+
+
+class DemoTests(unittest.TestCase):
+    """A free demo Steam lists with the game, and when it went up (the owner, 2026-12-04)."""
+
+    def test_the_listed_demo_and_when_it_went_up(self):
+        # Store Browse sometimes lists the same demo twice.
+        listed = with_demo(123, 4517540, 4517540)
+        self.assertEqual(demo_appid(listed), 4517540)
+        self.assertEqual(demo(listed, {"4517540": demo_item(4517540)}),
+                         {"appid": 4517540, "released_at": "2026-12-01T01:00:00Z"})
+        self.assertEqual(store_facts(123, listed, demos={"4517540": demo_item(4517540)})["demo"],
+                         {"appid": 4517540, "released_at": "2026-12-01T01:00:00Z"})
+
+    def test_no_demo_unreadable_or_not_out_is_none(self):
+        self.assertIsNone(demo_appid(store_item()))
+        for related in ({"demo_appid": []}, {"demo_appid": ["4517540", 0, -1, True]}, {"demo_appid": 4517540}, []):
+            with self.subTest(related=related):
+                self.assertIsNone(demo_appid(store_item(related_items=related)))
+        listed = with_demo(123, 4517540)
+        self.assertIsNone(demo(listed, None))
+        self.assertIsNone(demo(listed, {}))
+        self.assertIsNone(demo(listed, {"4517540": demo_item(4517541)}))
+        self.assertIsNone(demo(listed, {"4517540": demo_item(4517540, is_coming_soon=True)}))
+        self.assertIsNone(demo(listed, {"4517540": demo_item(4517540, at="soon")}))
+
+    def test_the_same_demo_keeps_its_record_and_a_new_one_is_read(self):
+        earlier = {"appid": 4517540, "released_at": "2026-12-01T01:00:00Z"}
+        self.assertEqual(demo(with_demo(123, 4517540), None, earlier), earlier)
+        self.assertIsNone(demo(with_demo(123, 4517541), None, earlier))
+        self.assertEqual(demo(with_demo(123, 4517541), {"4517541": demo_item(4517541, DEMO_UP + 86400)}, earlier),
+                         {"appid": 4517541, "released_at": "2026-12-02T01:00:00Z"})
+        # Steam no longer lists it: no demo.
+        self.assertIsNone(demo(store_item(), None, earlier))
 
 
 class StoreFactRefreshTests(MediaPublicationTests):
@@ -350,3 +405,56 @@ class AdvanceAccessRefreshTests(unittest.TestCase):
         self.assertIsNone(games["124"]["early_access"])
         self.assertEqual((result["facts_early_access_appids"], result["facts_full_release_appids"]), ([], [123]))
         self.assertEqual(result["facts_changed_appids"], [123])
+
+
+class DemoRefreshTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.data = Path(self.temp.name)
+        self.requests = []
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def demos(self):
+        return {key: entry["demo"] for key, entry in load_json(self.data / "store_facts.json")["games"].items()}
+
+    def steam(self, games, demos=None, down=False):
+        def fetch(appids, data_request):
+            self.requests.append((sorted(appids), data_request))
+            if data_request is cli.DEMO_REQUEST:
+                if down:
+                    raise RuntimeError("Steam is down")
+                return {key: value for key, value in (demos or {}).items() if int(key) in appids}
+            return {key: value for key, value in games.items() if int(key) in appids}
+        return fetch
+
+    def test_a_new_demo_is_read_once_and_kept_while_steam_lists_it(self):
+        games = {"123": with_demo(123, 4517540, 4517540), "124": store_item(124)}
+        first = cli.refresh_store_facts(self.data, [123, 124], NOW, self.steam(games, {"4517540": demo_item(4517540)}),
+                                        lambda ids: {})
+        self.assertEqual(self.demos(), {"123": {"appid": 4517540, "released_at": "2026-12-01T01:00:00Z"}, "124": None})
+        self.assertEqual(self.requests[-1], ([4517540], cli.DEMO_REQUEST))
+        self.assertEqual((first["facts_demo_appids"], first["facts_demo_count"], first["facts_demo_failed_appids"]),
+                         ([123], 1, []))
+        self.assertEqual(first["facts_changed_appids"], [123, 124])
+        self.requests.clear()
+        later = cli.refresh_store_facts(self.data, [123, 124], NOW + timedelta(hours=6), self.steam(games),
+                                        lambda ids: {})
+        self.assertEqual(self.requests, [([123, 124], cli.FACTS_REQUEST)])
+        self.assertEqual(self.demos()["123"]["released_at"], "2026-12-01T01:00:00Z")
+        self.assertEqual((later["facts_demo_count"], later["facts_changed_appids"]), (0, []))
+        # Steam stops listing it: the game has no demo.
+        cli.refresh_store_facts(self.data, [123, 124], NOW + timedelta(hours=12),
+                                self.steam({"123": store_item(123), "124": store_item(124)}), lambda ids: {})
+        self.assertEqual(self.demos(), {"123": None, "124": None})
+
+    def test_an_unreadable_demo_is_tried_again(self):
+        games = {"123": with_demo(123, 4517540)}
+        failed = cli.refresh_store_facts(self.data, [123], NOW, self.steam(games, down=True), lambda ids: {})
+        self.assertEqual((failed["facts_demo_failed_appids"], failed["facts_failed_appids"]), ([123], []))
+        self.assertIsNone(self.demos()["123"])
+        again = cli.refresh_store_facts(self.data, [123], NOW + timedelta(hours=6),
+                                        self.steam(games, {"4517540": demo_item(4517540)}), lambda ids: {})
+        self.assertEqual(again["facts_demo_failed_appids"], [])
+        self.assertEqual(self.demos()["123"], {"appid": 4517540, "released_at": "2026-12-01T01:00:00Z"})
