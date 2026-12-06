@@ -7,7 +7,7 @@ import unittest
 import refresh_media as cli
 from radar_backend.domain.steam_store_facts import (advance_access, demo, demo_appid, descriptors, early_access,
                                                     facts_document, needs_publication, price, rating, release,
-                                                    steam_deck, store_facts, valid_document)
+                                                    steam_deck, store_facts, valid_document, valid_entry)
 from radar_backend.publication import catalog
 from radar_backend.publication.media_snapshot import freeze
 from radar_backend.state.json_documents import load_json, write_json
@@ -83,6 +83,9 @@ class StoreFactParsingTests(unittest.TestCase):
         self.assertTrue(valid_document(facts_document({"123": entry}, "2026-11-19T02:00:00Z", "store")))
         early = {**entry, "advance_access": {"starts_at": "2026-12-01T17:00:00Z", "editions": ["Deluxe"]}}
         self.assertTrue(valid_document(facts_document({"123": early}, "2026-11-19T02:00:00Z", "store")))
+        priced = {**entry, "advance_access": {"starts_at": "2026-12-01T17:00:00Z", "editions": ["Deluxe"],
+                                              "price": {"free": False, "final_cents": 267000, "preorder": True}}}
+        self.assertTrue(valid_document(facts_document({"123": priced}, "2026-11-19T02:00:00Z", "store")))
         for broken in ({**entry, "steam_deck": "great"}, {**entry, "checked_at": "soon"},
                        {**entry, "rating": {"code": "R", "label": "普遍級", "descriptors": []}},
                        {**entry, "price": {"free": False, "final_cents": 10, "original_cents": 5, "discount_pct": 50}},
@@ -91,6 +94,13 @@ class StoreFactParsingTests(unittest.TestCase):
                        {**entry, "advance_access": {"starts_at": "2026-12-01T17:00:00Z"}},
                        {**entry, "advance_access": {"starts_at": "2026-12-01T17:00:00Z", "editions": [],
                                                     "days": 3}},
+                       {**entry, "advance_access": {"starts_at": "2026-12-01T17:00:00Z", "editions": [],
+                                                    "price": {"free": True, "preorder": True}}},
+                       {**entry, "advance_access": {"starts_at": "2026-12-01T17:00:00Z", "editions": [],
+                                                    "price": {"free": False, "final_cents": 267000}}},
+                       {**entry, "advance_access": {"starts_at": "2026-12-01T17:00:00Z", "editions": [],
+                                                    "price": {"free": False, "final_cents": "267000",
+                                                              "preorder": True}}},
                        {**entry, "early_access": {"active": "yes", "started_at": None, "full_release_at": None}},
                        {**entry, "early_access": {"active": True, "started_at": "soon", "full_release_at": None}},
                        {**entry, "early_access": {"active": True, "started_at": None}},
@@ -139,6 +149,30 @@ class AdvanceAccessTests(unittest.TestCase):
                          {"starts_at": "2026-12-01T17:00:00Z", "editions": ["Game Deluxe Edition"]})
         self.assertEqual(store_facts(123, upcoming(), packages)["advance_access"]["starts_at"],
                          "2026-12-01T17:00:00Z")
+
+    def test_the_cheapest_early_editions_own_price_comes_along(self):
+        # 進擊的巨人３ (2026-12-06): the game NT$1,990, its 數位豪華版 package NT$2,670.
+        item = upcoming()
+        item["purchase_options"] = [{**EDITIONS[0], "final_price_in_cents": "199000"},
+                                    {**EDITIONS[1], "final_price_in_cents": "267000"}, EDITIONS[2]]
+        packages = {"11": package(11), "12": package(12, RELEASE - 3 * 86400)}
+        self.assertEqual(advance_access(item, packages)["price"], {"free": False, "final_cents": 267000, "preorder": True})
+        # On sale, with a second early edition: the cheaper one, with its cut.
+        item["purchase_options"][1].update(original_price_in_cents="267000", final_price_in_cents="213600",
+                                           discount_pct=20, active_discounts=[{"discount_end_date": RELEASE}])
+        item["purchase_options"].append({"packageid": 14, "purchase_option_name": "Game Ultimate Edition",
+                                         "final_price_in_cents": "333800"})
+        packages["14"] = package(14, RELEASE - 3 * 86400)
+        found = advance_access(item, packages)
+        self.assertEqual(found["editions"], ["Game Deluxe Edition", "Game Ultimate Edition"])
+        self.assertEqual(found["price"], {"free": False, "final_cents": 213600, "original_cents": 267000,
+                                          "discount_pct": 20, "discount_ends_at": "2026-12-04T17:00:00Z",
+                                          "preorder": True})
+        self.assertTrue(valid_entry({**store_facts(123, item, packages), "checked_at": "2026-12-06T09:00:00Z"}))
+        # Only an edition that plays early counts; without its own price there is none.
+        packages["12"], packages["14"] = package(12), package(14)
+        self.assertIsNone(advance_access(item, packages))
+        self.assertNotIn("price", advance_access(upcoming(), {"12": package(12, RELEASE - 86400)}))
 
     def test_app_release_alone_or_unnamed_package(self):
         self.assertEqual(advance_access(upcoming(advance_access_date=str(RELEASE - 86400)), {}),

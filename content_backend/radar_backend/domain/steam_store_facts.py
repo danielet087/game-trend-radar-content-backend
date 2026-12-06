@@ -153,13 +153,22 @@ def edition_packages(item: dict) -> dict[int, str | None]:
     return found
 
 
+def _purchase_option(item: dict, packageid: int) -> dict | None:
+    options = [*(item.get("purchase_options") or []), item.get("best_purchase_option")]
+    return next((option for option in options if isinstance(option, dict) and option.get("packageid") == packageid), None)
+
+
 def advance_access(item: dict, packages: dict | None) -> dict | None:
-    """When some editions can be played before the full release, and which ones.
+    """When some editions can be played before the full release, which ones,
+    and the price of the cheapest of them.
 
     ``packages`` maps a package ID string to its Store Browse item. The start
-    is the earliest one found; it must come before the full release.
+    is the earliest one found; it must come before the full release. The price
+    is an early edition's own purchase option in the game's item, read as the
+    game's price is (2026-12-06, the owner: 豪華版價錢; 進擊的巨人３'s 數位豪華版
+    package 1725136, NT$2,670), with ``preorder`` while the game is coming soon.
     """
-    starts, editions = [], []
+    starts, editions, prices = [], [], []
     start = _instant(_release(item).get("advance_access_date"))
     if start:
         starts.append(start)
@@ -172,12 +181,19 @@ def advance_access(item: dict, packages: dict | None) -> dict | None:
         label = name or (row["name"].strip() if isinstance(row.get("name"), str) and row["name"].strip() else None)
         if label and label not in editions:
             editions.append(label)
+        option = _purchase_option(item, packageid)
+        cost = price({"best_purchase_option": option}) if option else None
+        if cost and not cost["free"]:
+            prices.append(cost)
     if not starts:
         return None
     full = _instant(_release(item).get("steam_release_date"))
     if full and min(starts) >= full:
         return None
-    return {"starts_at": timestamp(min(starts)), "editions": editions}
+    result = {"starts_at": timestamp(min(starts)), "editions": editions}
+    if prices:
+        result["price"] = {**min(prices, key=lambda row: row["final_cents"]), "preorder": coming_soon(item)}
+    return result
 
 
 def _stamp(value: datetime | None) -> str | None:
@@ -304,10 +320,15 @@ def _valid_price(value: object) -> bool:
 def _valid_advance_access(value: object) -> bool:
     if value is None:
         return True
-    editions = value.get("editions") if isinstance(value, dict) else None
-    return (set(value) == {"starts_at", "editions"} and aware_time(value["starts_at"]) is not None
+    if not isinstance(value, dict) or set(value) - {"price"} != {"starts_at", "editions"}:
+        return False
+    editions, cost = value.get("editions"), value.get("price")
+    return (aware_time(value["starts_at"]) is not None
             and isinstance(editions, list) and len(editions) <= 20
-            and all(isinstance(name, str) and name.strip() for name in editions))
+            and all(isinstance(name, str) and name.strip() for name in editions)
+            and ("price" not in value or (isinstance(cost, dict) and cost.get("free") is False
+                                          and type(cost.get("preorder")) is bool
+                                          and _valid_price({key: cost[key] for key in cost if key != "preorder"}))))
 
 
 def _valid_early_access(value: object) -> bool:
