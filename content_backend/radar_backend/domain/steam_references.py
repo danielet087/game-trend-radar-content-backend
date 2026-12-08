@@ -1,12 +1,18 @@
-"""Steam reference rows: the Steam version of a public console game.
+"""Steam reference rows: the Steam version of a public console game, or of a
+Twitch game the site has no Steam page for.
 
 A console game (data/nintendo_upcoming.json) whose IGDB record names exactly
 one Steam product gets that product's public Steam facts here, so its game
-page can be built on the Steam version. A reference row is not a Steam radar
+page can be built on the Steam version. So does a Twitch game with only the
+simple game page (data/twitch_profiles.json, the Twitch collection's IGDB
+profiles) whose IGDB record lists exactly one Steam product (2026-12-08, the
+owner's 34 Twitch games: 「依據 STEAM(IGDB) 這幾款先更新 遊戲頁」); its page
+becomes that Steam version's page. A reference row is not a Steam radar
 admission: no Followers, no Steam calendar entry and no radar activity. It
-only exists while the console game is public, still names this product, the
-product is not already in the Steam catalog, every console game naming it has
-the same title, and the product passes the same sexual-content screen.
+only exists while the console game is public (or the Twitch game keeps its
+profile), still names this product, the product is not already in the Steam
+catalog, every game naming it has the same title, and the product passes the
+same sexual-content screen.
 """
 from __future__ import annotations
 
@@ -21,6 +27,7 @@ from radar_backend.domain.player_categories import category_fields
 REFERENCES_FILE = "steam_references.json"
 STATUS_FILE = "steam_reference_status.json"
 CONSOLE_FILE = "nintendo_upcoming.json"
+TWITCH_FILE = "twitch_profiles.json"
 SCHEMA_VERSION = 1
 METHOD = "igdb_console_steam_link_v1"
 REFRESH_INTERVAL = timedelta(days=3)
@@ -34,6 +41,7 @@ _WORDS = re.compile(r"[0-9a-z]+|[぀-ヿ㐀-鿿]")
 _ROMAN = {"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7", "viii": "8", "ix": "9", "x": "10"}
 # A Store title's subtitle or edition starts at one of these.
 _SUBTITLE = re.compile(r":|：|\s[-–—]|\s/|\s\+\s|\s\(|（")
+_TWITCH_ID = re.compile(r"[1-9][0-9]{0,15}")
 
 
 def aware_time(value: object) -> datetime | None:
@@ -78,6 +86,43 @@ def console_links(native: object) -> dict[int, list[dict]]:
             continue
         links.setdefault(appid, []).append({"igdb_id": game["igdb_id"], "name_en": name.strip()})
     return {appid: sorted(rows, key=lambda row: row["igdb_id"]) for appid, rows in sorted(links.items())}
+
+
+class TwitchProfilesUnavailable(ValueError):
+    """The Twitch profiles file is present but cannot be read."""
+
+
+def twitch_links(profiles: object) -> dict[int, list[dict]]:
+    """AppID -> the Twitch-only games naming it (IGDB id, IGDB title, Twitch id).
+
+    A profile whose IGDB record lists exactly one Steam product (steam_appids);
+    one fetched before that field names none, and neither does an adult one
+    (content_withheld: the simple page shows no images either).
+    """
+    if not isinstance(profiles, dict) or profiles.get("schema_version") != 1 or not isinstance(profiles.get("games"), dict):
+        raise TwitchProfilesUnavailable("Malformed Twitch profiles")
+    links: dict[int, list[dict]] = {}
+    for twitch_id, profile in profiles["games"].items():
+        if (not isinstance(twitch_id, str) or not _TWITCH_ID.fullmatch(twitch_id) or not isinstance(profile, dict)
+                or profile.get("twitch_game_id") != twitch_id or profile.get("content_withheld") is not False
+                or type(profile.get("igdb_id")) is not int or profile["igdb_id"] <= 0):
+            continue
+        appids, name = profile.get("steam_appids"), profile.get("name")
+        if (not isinstance(appids, list) or len(appids) != 1 or type(appids[0]) is not int or appids[0] <= 0
+                or not isinstance(name, str) or not name.strip()):
+            continue
+        links.setdefault(appids[0], []).append({"igdb_id": profile["igdb_id"], "name_en": name.strip(),
+                                                "twitch_game_id": twitch_id})
+    return {appid: sorted(rows, key=lambda row: int(row["twitch_game_id"])) for appid, rows in sorted(links.items())}
+
+
+def reference_links(native: object, profiles: object | None) -> dict[int, list[dict]]:
+    """AppID -> every game naming it: the public console games, then the Twitch-only
+    games (profiles None: no Twitch file, so no Twitch game names one)."""
+    links = {appid: list(rows) for appid, rows in console_links(native).items()}
+    for appid, rows in (twitch_links(profiles) if profiles is not None else {}).items():
+        links.setdefault(appid, []).extend(rows)
+    return dict(sorted(links.items()))
 
 
 def title_tokens(value: object) -> tuple[str, ...]:
@@ -207,14 +252,30 @@ def reference_record(appid: int, links: list[dict], *, english: dict, traditiona
         "main_capsule_image_2x": steam_asset_url(appid, fmt, assets.get("main_capsule_2x")) or "",
         **description,
         **{key: taxonomy.get(key) or ([] if key in ("tags", "genres") else {}) for key in TAXONOMY_KEYS},
-        "reference": {"method": METHOD, "igdb_ids": [row["igdb_id"] for row in links],
-                      "console_titles": [row["name_en"] for row in links], "title_match": match},
+        "reference": {"method": METHOD, **link_fields(links), "title_match": match},
         "checked_at": checked_at,
     }
 
 
+# The reference fields naming the games a row was checked against.
+LINK_KEYS = ("igdb_ids", "console_titles", "twitch_game_ids", "twitch_titles")
+
+
+def link_fields(links: list[dict]) -> dict:
+    """igdb_ids and console_titles as for console games alone; with a Twitch
+    game, its Twitch id and IGDB title too."""
+    console = [row for row in links if "twitch_game_id" not in row]
+    twitch = [row for row in links if "twitch_game_id" in row]
+    fields = {"igdb_ids": sorted({row["igdb_id"] for row in links}), "console_titles": [row["name_en"] for row in console]}
+    if twitch:
+        fields["twitch_game_ids"] = [row["twitch_game_id"] for row in twitch]
+        fields["twitch_titles"] = [row["name_en"] for row in twitch]
+    return fields
+
+
 def link_signature(links: list[dict]) -> list[list]:
-    return [[row["igdb_id"], row["name_en"]] for row in links]
+    return [[row["igdb_id"], row["name_en"], *(["twitch:" + row["twitch_game_id"]] if "twitch_game_id" in row else [])]
+            for row in links]
 
 
 def due_at(checkpoint: dict, links: list[dict], has_record: bool) -> datetime:
@@ -234,9 +295,12 @@ def valid_record(record: object) -> bool:
     if not isinstance(record, dict) or type(record.get("appid")) is not int or record["appid"] <= 0:
         return False
     reference = record.get("reference")
+    twitch = reference.get("twitch_game_ids", ["1"]) if isinstance(reference, dict) else None
     return (isinstance(reference, dict) and reference.get("method") == METHOD
             and isinstance(reference.get("igdb_ids"), list) and reference["igdb_ids"]
             and all(type(value) is int and value > 0 for value in reference["igdb_ids"])
+            and isinstance(twitch, list) and twitch
+            and all(isinstance(value, str) and _TWITCH_ID.fullmatch(value) for value in twitch)
             and record.get("sexual_content_screened") is True and record.get("followers") is None
             and isinstance(record.get("name"), str) and record["name"].strip() != ""
             and aware_time(record.get("checked_at")) is not None)
@@ -256,13 +320,12 @@ def references_document(records: list[dict], generated_at: str) -> dict:
 
 
 def current_records(records: list[dict], links: dict[int, list[dict]], catalog: set[int], blocked: set[int]) -> list[dict]:
-    """Records still justified by the latest console catalog and Steam catalog."""
+    """Records still justified by the latest console catalog, Twitch profiles and Steam catalog."""
     kept = []
     for record in records:
         appid = record["appid"]
         rows = links.get(appid)
         if (rows and appid not in catalog and appid not in blocked
-                and record["reference"]["igdb_ids"] == [row["igdb_id"] for row in rows]
-                and record["reference"].get("console_titles") == [row["name_en"] for row in rows]):
+                and {key: record["reference"][key] for key in LINK_KEYS if key in record["reference"]} == link_fields(rows)):
             kept.append(record)
     return kept

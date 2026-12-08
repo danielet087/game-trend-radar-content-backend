@@ -1,13 +1,16 @@
-"""Refresh the Steam versions of public console games.
+"""Refresh the Steam versions of public console games and of Twitch-only games.
 
 python content_backend/refresh_references.py --data-dir /path/to/frontend/data
 
 Writes data/steam_references.json and data/steam_reference_status.json only.
 A console game that names one Steam product (and is the only public console
 game naming it under another title) gets that product's Store facts, checked
-every three days and at once when the console link changes. Products already
-in the Steam catalog, excluded by the adult audit, failing the content screen
-or titled as something else get no reference row.
+every three days and at once when the console link changes. So does a Twitch
+game with only the simple game page whose IGDB record lists exactly one Steam
+product (data/twitch_profiles.json, 2026-12-08). Products already in the Steam
+catalog, excluded by the adult audit, failing the content screen, not a game
+or titled as something else get no reference row; the run's report names each
+product it checked with its outcome.
 """
 from __future__ import annotations
 
@@ -24,9 +27,10 @@ from localized_descriptions import description_fields
 from radar_backend.adapters import steam_store
 from radar_backend.domain.content import APPDETAILS, STORE_BROWSE, taxonomy_fields
 from radar_backend.domain.steam_references import (CONSOLE_FILE, REFERENCES_FILE, RETRY_DELAY, STATUS_FILE,
-                                                   console_links, current_records, due_at, link_signature,
-                                                   reference_record, references_document, timestamp,
-                                                   title_match, valid_document)
+                                                   TWITCH_FILE, TwitchProfilesUnavailable, current_records,
+                                                   due_at, link_signature,
+                                                   reference_links, reference_record, references_document,
+                                                   timestamp, title_match, valid_document)
 from radar_backend.domain.steam_taxonomy import TAG_LIST
 from radar_backend.publication import catalog
 from radar_backend.publication.content_snapshot import strict_catalog
@@ -159,7 +163,7 @@ def evaluate(client, appid: int, links: list[dict], items: dict[str, dict], now:
         (traditional.get("basic_info") or {}).get("short_description") or details.get("short_description"),
         (simplified.get("basic_info") or {}).get("short_description"))
     taxonomy = taxonomy_fields(store_taxonomy(client, appid, traditional, details), appid, checked_at)
-    best = "exact" if "exact" in matches else "subtitle" if "subtitle" in matches else "contained"
+    best = next(kind for kind in ("exact", "subtitle", "contained") if kind in matches)
     try:
         record = reference_record(appid, links, english=english, traditional=traditional, simplified=simplified,
                                   details=details, taxonomy=taxonomy, descriptions=descriptions, match=best,
@@ -167,6 +171,18 @@ def evaluate(client, appid: int, links: list[dict], items: dict[str, dict], now:
     except ValueError as error:
         return "unavailable", str(error), None
     return "accepted", decision.reason, record
+
+
+def load_links(data_dir: Path) -> dict[int, list[dict]]:
+    """Every game naming a Steam product; raises when the console catalog or a
+    present Twitch profiles file cannot be read (TwitchProfilesUnavailable).
+    No Twitch file names none."""
+    twitch = data_dir / TWITCH_FILE
+    try:
+        profiles = load_json(twitch) if twitch.is_file() else None
+    except (OSError, ValueError, TypeError) as error:
+        raise TwitchProfilesUnavailable(str(error)) from error
+    return reference_links(load_json(data_dir / CONSOLE_FILE), profiles)
 
 
 def refresh(data_dir: Path, *, max_games: int = 60, max_seconds: int = 150, now: datetime | None = None,
@@ -182,11 +198,12 @@ def refresh(data_dir: Path, *, max_games: int = 60, max_seconds: int = 150, now:
     except (OSError, ValueError, TypeError):
         prior_status = {}
     try:
-        links = console_links(load_json(data_dir / CONSOLE_FILE))
-    except (OSError, ValueError, TypeError):
-        # Without the console catalog nothing is decided: keep what is published.
+        links = load_links(data_dir)
+    except (OSError, ValueError, TypeError) as error:
+        # Without the console catalog or the Twitch profiles nothing is decided: keep what is published.
+        reason = "twitch_profiles_unavailable" if isinstance(error, TwitchProfilesUnavailable) else "console_catalog_unavailable"
         report = {"schema_version": 1, "generated_at": timestamp(now), "checkpoints": prior_status.get("checkpoints") or {},
-                  "stop_reason": "console_catalog_unavailable", "changed": False,
+                  "stop_reason": reason, "changed": False,
                   "reference_count": len((previous or {}).get("games", []))}
         write_json(status_path, report)
         print(json.dumps({key: value for key, value in report.items() if key != "checkpoints"}), flush=True)
@@ -253,9 +270,16 @@ def refresh(data_dir: Path, *, max_games: int = 60, max_seconds: int = 150, now:
     counts: dict[str, int] = {}
     for checkpoint in checkpoints.values():
         counts[checkpoint.get("outcome", "unknown")] = counts.get(checkpoint.get("outcome", "unknown"), 0) + 1
+    twitch = {appid for appid, rows in candidates.items() if any("twitch_game_id" in row for row in rows)}
     report = {"schema_version": 1, "generated_at": timestamp(now), "checkpoints": checkpoints,
               "linked_count": len(links), "candidate_count": len(candidates), "reference_count": len(records),
+              "twitch_candidate_count": len(twitch), "twitch_reference_count": len(twitch & set(records)),
               "due_count": len(due), "checked_appids": sorted(outcomes), "outcome_counts": dict(sorted(counts.items())),
+              # Each product this run checked, with the games naming it (the owner's list of failures).
+              "checked": [{"appid": appid, "outcome": outcomes[appid],
+                           "games": [row["name_en"] for row in candidates[appid]],
+                           "twitch_game_ids": [row["twitch_game_id"] for row in candidates[appid] if "twitch_game_id" in row]}
+                          for appid in sorted(outcomes)],
               "pending_count": len(pending), "complete": not pending, "changed": changed,
               "requests": getattr(client, "requests", None),
               "stop_reason": stop_reason or ("game_budget" if len(due) > len(selected) else ""),
