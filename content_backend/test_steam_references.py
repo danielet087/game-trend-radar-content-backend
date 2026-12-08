@@ -129,10 +129,8 @@ class LinkAndTitleTests(unittest.TestCase):
             ("Kingdom Hearts Birth by Sleep Final Mix", "KINGDOM HEARTS -HD 1.5+2.5 ReMIX-", None),
             ("Kingdom Hearts Dream Drop Distance HD", "KINGDOM HEARTS HD 2.8 Final Chapter Prologue", None),
             ("Hela", "Hela 2", None),
-            # A remaster sold on the original's page (2026-12-08); only that word.
-            ("The Witcher 3: Wild Hunt Remastered", "The Witcher 3: Wild Hunt", "remaster"),
-            ("Foo Remaster", "Foo™", "remaster"),
-            ("Foo Remastered 2", "Foo", None),
+            # The IGDB title may not add a word, even "Remastered".
+            ("The Witcher 3: Wild Hunt Remastered", "The Witcher 3: Wild Hunt", None),
             ("Foo HD", "Foo", None),
             ("Foo: Definitive Edition", "Foo", None),
             ("Doom", "DOOM Eternal", None),
@@ -269,7 +267,7 @@ class TwitchRefreshTests(ReferenceData):
         self.write_twitch()
         self.items.update({3669200: {**browse(3669200, "Guildrun"), "name_tw": "Guildrun"},
                            1374680: browse(1374680, "Hazard Levels"),
-                           292030: {**browse(292030, "The Witcher 3: Wild Hunt"), "name_tw": "巫師 3：狂獵"},
+                           292030: {**browse(292030, "The Witcher 3: Wild Hunt Remastered"), "name_tw": "巫師3：狂獵 — 重製版"},
                            800: browse(800, "Something Else")})
 
     def write_twitch(self):
@@ -286,8 +284,8 @@ class TwitchRefreshTests(ReferenceData):
         self.assertEqual(rows[1374680]["reference"], {
             "method": "igdb_console_steam_link_v1", "igdb_ids": [371097], "console_titles": ["Hazard Levels"],
             "twitch_game_ids": ["1377036571"], "twitch_titles": ["Hazard Levels"], "title_match": "exact"})
-        self.assertEqual(rows[292030]["reference"]["title_match"], "remaster")
-        self.assertEqual(rows[292030]["display_name"], "巫師 3：狂獵")
+        self.assertEqual(rows[292030]["reference"]["title_match"], "exact")
+        self.assertEqual(rows[292030]["display_name"], "巫師3：狂獵 — 重製版")
         # Followers stay out, as for a console game's Steam version.
         self.assertIsNone(rows[3669200]["followers"])
         self.assertTrue(valid_document(load_json(self.data / "steam_references.json")))

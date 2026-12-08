@@ -102,7 +102,7 @@ python content_backend/refresh_media.py --data-dir /path/to/frontend/data --max-
 Twitch 才收錄、網站只有簡易遊戲頁的遊戲（`data/twitch_profiles.json`，Twitch 收集寫的 IGDB 資料）也一樣（2026-12-08，擁有者的「34 款」）：IGDB 只列一個 Steam 商品（`steam_appids` 只有一個；之前抓的資料沒有這欄，不算）、不是成人內容（`content_withheld`）的，用同一套核對做 Steam 參考資料，網站把它的遊戲頁換成這個 Steam 版的頁面。同一個商品同時被主機遊戲和 Twitch 遊戲連到時是同一筆，名稱都要對得上；`reference` 另記 `twitch_game_ids`、`twitch_titles`（只連到主機遊戲的那筆跟以前一模一樣）。Twitch 遊戲的資料拿掉或改連別的商品，參考資料也拿掉。Twitch 資料檔讀不懂時整輪不動（`twitch_profiles_unavailable`）；沒有這個檔就當沒有 Twitch 遊戲。每輪的報告（工作紀錄）列出這輪查的每個商品、結果和連到它的遊戲（`checked`），沒通過的名單從這裡看。
 
 - **哪些商品**：主機遊戲的 IGDB 網站欄只連到一個 Steam 商品（`steam_appid` 若有，必須一致；跟網站 `nintendoSteamIdentity` 同一條規則），而且這個商品不在 Steam 目錄、也沒被成人審核排除。
-- **名稱核對**：連到同一個商品的每一款主機遊戲，英文名稱都要對得上 Steam 的英文商品名。Steam 名稱可以多出分隔符號後的副標或版本（「KINGDOM HEARTS III + Re Mind (DLC)」「Mafia III: Definitive Edition」），或前後多出品牌字（「Disney Epic Mickey: Rebrushed」），但不能多出數字（「Hela 2」是另一款）；主機遊戲的名稱一個字都不能少，所以合輯（「KINGDOM HEARTS -HD 1.5+2.5 ReMIX-」）不會被當成其中一款；唯一的例外是 IGDB 名稱在 Steam 名稱後面只多了「Remastered／Remaster」（重製版直接更新在原本的 Steam 頁上：IGDB 的「The Witcher 3: Wild Hunt Remastered」是 Steam 的「The Witcher 3: Wild Hunt」，`title_match: remaster`）。羅馬數字視同阿拉伯數字。
+- **名稱核對**：連到同一個商品的每一款主機遊戲，英文名稱都要對得上 Steam 的英文商品名。Steam 名稱可以多出分隔符號後的副標或版本（「KINGDOM HEARTS III + Re Mind (DLC)」「Mafia III: Definitive Edition」），或前後多出品牌字（「Disney Epic Mickey: Rebrushed」），但不能多出數字（「Hela 2」是另一款）；主機遊戲的名稱一個字都不能少，所以合輯（「KINGDOM HEARTS -HD 1.5+2.5 ReMIX-」）不會被當成其中一款。羅馬數字視同阿拉伯數字。
 - **內容篩選**：跟 Steam 收錄一樣用 `decide_content` 看同一個 AppID 的分級描述與商店介紹；被排除或待審的都不存。appdetails 的類型必須是 `game`。
 - **內容**：台灣商店的英文／繁中／簡中名稱（簡中轉繁）、語言支援、遊玩方式、發售日（照台灣商店顯示的日期；未上市只收已公布確切日期的）、圖片、簡介（同一套繁中／簡中轉繁／英文規則）、TAG 與類型。只留遊戲頁要讀的欄位，檔案不縮排（清單頁會跟目錄一起讀）。
 - **影音與售價**：這些 AppID 跟目錄遊戲一樣有 `data/media/{appid}.json` 與 `store_facts.json` 的資料；參考資料拿掉時一起移除。

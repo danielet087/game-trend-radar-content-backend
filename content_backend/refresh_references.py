@@ -163,7 +163,7 @@ def evaluate(client, appid: int, links: list[dict], items: dict[str, dict], now:
         (traditional.get("basic_info") or {}).get("short_description") or details.get("short_description"),
         (simplified.get("basic_info") or {}).get("short_description"))
     taxonomy = taxonomy_fields(store_taxonomy(client, appid, traditional, details), appid, checked_at)
-    best = next(kind for kind in ("exact", "subtitle", "contained", "remaster") if kind in matches)
+    best = next(kind for kind in ("exact", "subtitle", "contained") if kind in matches)
     try:
         record = reference_record(appid, links, english=english, traditional=traditional, simplified=simplified,
                                   details=details, taxonomy=taxonomy, descriptions=descriptions, match=best,

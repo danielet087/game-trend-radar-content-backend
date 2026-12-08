@@ -41,10 +41,6 @@ _WORDS = re.compile(r"[0-9a-z]+|[぀-ヿ㐀-鿿]")
 _ROMAN = {"ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7", "viii": "8", "ix": "9", "x": "10"}
 # A Store title's subtitle or edition starts at one of these.
 _SUBTITLE = re.compile(r":|：|\s[-–—]|\s/|\s\+\s|\s\(|（")
-# A remaster sold on the original's Steam page: IGDB's "The Witcher 3: Wild Hunt
-# Remastered" is Steam's "The Witcher 3: Wild Hunt" (2026-12-08). Only these
-# words may follow the Store title.
-_REMASTER = frozenset({"remastered", "remaster"})
 _TWITCH_ID = re.compile(r"[1-9][0-9]{0,15}")
 
 
@@ -145,8 +141,7 @@ def title_match(console_name: object, steam_name: object) -> str | None:
     ("+ Re Mind (DLC)", ": Definitive Edition") or a brand around the same
     words ("Disney Epic Mickey: Rebrushed"), but never a number: "Hela 2" is
     another game. The console title may not drop words, so a collection such
-    as "KINGDOM HEARTS -HD 1.5+2.5 ReMIX-" never matches one game inside it;
-    it may only add "Remastered" (a remaster sold on the original's page).
+    as "KINGDOM HEARTS -HD 1.5+2.5 ReMIX-" never matches one game inside it.
     """
     wanted = title_tokens(console_name)
     full = title_tokens(steam_name)
@@ -162,8 +157,6 @@ def title_match(console_name: object, steam_name: object) -> str | None:
                  else full[:-len(wanted)] if full[-len(wanted):] == wanted else None)
         if extra and not any(_numeral(token) for token in extra):
             return "contained"
-    if len(wanted) > len(full) and wanted[:len(full)] == full and set(wanted[len(full):]) <= _REMASTER:
-        return "remaster"
     return None
 
 
