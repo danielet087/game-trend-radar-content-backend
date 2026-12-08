@@ -7,8 +7,9 @@ import unittest
 import refresh_media
 import refresh_references as cli
 from radar_backend.adapters.steam_store import SteamRateLimit
-from radar_backend.domain.steam_references import (MINIMUM_TIME, console_links, current_records, due_at,
-                                                   link_signature, reference_release, steam_link, title_match,
+from radar_backend.domain.steam_references import (MINIMUM_TIME, TwitchProfilesUnavailable, console_links,
+                                                   current_records, due_at, link_signature, reference_links,
+                                                   reference_release, steam_link, title_match, twitch_links,
                                                    valid_document)
 from radar_backend.publication import catalog
 from radar_backend.publication.media_snapshot import FrozenMediaPublication, OWNED_PATHS, freeze
@@ -31,6 +32,17 @@ def console(igdb_id, name, *urls, steam_appid=None):
 
 def store(appid):
     return f"https://store.steampowered.com/app/{appid}/slug"
+
+
+def profile(twitch_id, igdb_id, name, *appids, withheld=False, **extra):
+    """A Twitch game's IGDB profile as the Twitch collection publishes it (trimmed)."""
+    return {"twitch_game_id": twitch_id, "igdb_id": igdb_id, "name": name, "content_withheld": withheld,
+            "websites": [{"kind": "steam", "url": store(appid)} for appid in appids[:1]],
+            "steam_appids": sorted(appids), **extra}
+
+
+def profiles(*rows):
+    return {"schema_version": 1, "updated_at": "2026-11-19T01:00:00Z", "games": {row["twitch_game_id"]: row for row in rows}}
 
 
 def browse(appid, name, *, tagids=(19, 21), descriptors=(), coming_soon=False, display=None, stamp=RELEASED,
@@ -117,6 +129,12 @@ class LinkAndTitleTests(unittest.TestCase):
             ("Kingdom Hearts Birth by Sleep Final Mix", "KINGDOM HEARTS -HD 1.5+2.5 ReMIX-", None),
             ("Kingdom Hearts Dream Drop Distance HD", "KINGDOM HEARTS HD 2.8 Final Chapter Prologue", None),
             ("Hela", "Hela 2", None),
+            # A remaster sold on the original's page (2026-12-08); only that word.
+            ("The Witcher 3: Wild Hunt Remastered", "The Witcher 3: Wild Hunt", "remaster"),
+            ("Foo Remaster", "Foo™", "remaster"),
+            ("Foo Remastered 2", "Foo", None),
+            ("Foo HD", "Foo", None),
+            ("Foo: Definitive Edition", "Foo", None),
             ("Doom", "DOOM Eternal", None),
             ("Resident Evil", "Resident Evil 4", None),
             ("", "Anything", None),
@@ -124,6 +142,35 @@ class LinkAndTitleTests(unittest.TestCase):
         for console_name, steam_name, expected in cases:
             with self.subTest(console_name=console_name, steam_name=steam_name):
                 self.assertEqual(title_match(console_name, steam_name), expected)
+
+
+class TwitchLinkTests(unittest.TestCase):
+    def test_a_twitch_game_whose_igdb_lists_one_steam_product_names_it(self):
+        document = profiles(
+            profile("415998825", 410290, "Guildrun", 3669200),
+            profile("2", 2, "Two Products", 10, 11),
+            profile("3", 3, "Adult", 12, withheld=True),
+            {**profile("4", 4, "Fetched before the field", 13), "steam_appids": None},
+            {key: value for key, value in profile("5", 5, "Older", 14).items() if key != "steam_appids"},
+            profile("6", 6, "No Steam"))
+        document["games"]["7"] = profile("8", 7, "Filed under another Twitch id", 15)
+        links = twitch_links(document)
+        self.assertEqual(links, {3669200: [{"igdb_id": 410290, "name_en": "Guildrun", "twitch_game_id": "415998825"}]})
+        with self.assertRaises(TwitchProfilesUnavailable):
+            twitch_links({"schema_version": 2, "games": {}})
+
+    def test_console_and_twitch_games_naming_one_product_are_checked_together(self):
+        native = {"schema_version": 1, "games": [console(371097, "Hazard Levels", store(1374680))]}
+        links = reference_links(native, profiles(profile("1377036571", 371097, "Hazard Levels", 1374680),
+                                                 profile("9", 9, "Guildrun", 3669200)))
+        self.assertEqual(links[1374680], [{"igdb_id": 371097, "name_en": "Hazard Levels"},
+                                          {"igdb_id": 371097, "name_en": "Hazard Levels", "twitch_game_id": "1377036571"}])
+        self.assertEqual(list(links), [1374680, 3669200])
+        # Without the Twitch file only the console games name products.
+        self.assertEqual(reference_links(native, None), {1374680: [{"igdb_id": 371097, "name_en": "Hazard Levels"}]})
+        # A console game's signature is as before; a Twitch game's says which one.
+        self.assertEqual(link_signature(links[1374680]),
+                         [[371097, "Hazard Levels"], [371097, "Hazard Levels", "twitch:1377036571"]])
 
 
 class ReleaseAndDueTests(unittest.TestCase):
@@ -207,6 +254,83 @@ class ReferenceData(unittest.TestCase):
 
     def run_refresh(self, client=None, now=NOW, **budget):
         return cli.refresh(self.data, now=now, client=client or FakeClient(self.items), **budget)
+
+
+class TwitchRefreshTests(ReferenceData):
+    def setUp(self):
+        super().setUp()
+        self.games = [console(1, "Kingdom Hearts III", store(500)), console(371097, "Hazard Levels", store(1374680))]
+        self.write_console()
+        self.twitch = [profile("415998825", 410290, "Guildrun", 3669200),
+                       profile("1377036571", 371097, "Hazard Levels", 1374680),
+                       profile("1254042066", 415005, "The Witcher 3: Wild Hunt Remastered", 292030),
+                       profile("3", 3, "Another Game", 800),
+                       profile("4", 4, "Two Products", 900, 901)]
+        self.write_twitch()
+        self.items.update({3669200: {**browse(3669200, "Guildrun"), "name_tw": "Guildrun"},
+                           1374680: browse(1374680, "Hazard Levels"),
+                           292030: {**browse(292030, "The Witcher 3: Wild Hunt"), "name_tw": "巫師 3：狂獵"},
+                           800: browse(800, "Something Else")})
+
+    def write_twitch(self):
+        write_json(self.data / "twitch_profiles.json", profiles(*self.twitch))
+
+    def test_twitch_only_games_get_their_steam_versions(self):
+        report = self.run_refresh()
+        rows = {row["appid"]: row for row in load_json(self.data / "steam_references.json")["games"]}
+        self.assertEqual(sorted(rows), [500, 292030, 1374680, 3669200])
+        self.assertEqual(rows[3669200]["reference"], {
+            "method": "igdb_console_steam_link_v1", "igdb_ids": [410290], "console_titles": [],
+            "twitch_game_ids": ["415998825"], "twitch_titles": ["Guildrun"], "title_match": "exact"})
+        # A console game and its Twitch game share one row.
+        self.assertEqual(rows[1374680]["reference"], {
+            "method": "igdb_console_steam_link_v1", "igdb_ids": [371097], "console_titles": ["Hazard Levels"],
+            "twitch_game_ids": ["1377036571"], "twitch_titles": ["Hazard Levels"], "title_match": "exact"})
+        self.assertEqual(rows[292030]["reference"]["title_match"], "remaster")
+        self.assertEqual(rows[292030]["display_name"], "巫師 3：狂獵")
+        # Followers stay out, as for a console game's Steam version.
+        self.assertIsNone(rows[3669200]["followers"])
+        self.assertTrue(valid_document(load_json(self.data / "steam_references.json")))
+        # Another product's title fails; two Steam products name none.
+        self.assertEqual(report["checkpoints"]["800"]["outcome"], "title_mismatch")
+        self.assertNotIn("900", report["checkpoints"])
+        self.assertEqual((report["twitch_candidate_count"], report["twitch_reference_count"]), (4, 3))
+        # The report names each product checked, with its games (the owner's failure list).
+        checked = {row["appid"]: row for row in report["checked"]}
+        self.assertEqual(checked[800], {"appid": 800, "outcome": "title_mismatch", "games": ["Another Game"],
+                                        "twitch_game_ids": ["3"]})
+
+    def test_a_twitch_game_losing_its_profile_or_link_loses_its_reference(self):
+        self.run_refresh()
+        self.twitch = [row for row in self.twitch if row["twitch_game_id"] != "415998825"]
+        self.twitch[0] = profile("1377036571", 371097, "Hazard Levels", 1374680, 1374681)
+        self.write_twitch()
+        report = self.run_refresh(FakeClient(self.items), now=NOW + timedelta(hours=1))
+        rows = {row["appid"]: row for row in load_json(self.data / "steam_references.json")["games"]}
+        self.assertNotIn(3669200, rows)
+        self.assertNotIn("3669200", report["checkpoints"])
+        # Hazard Levels' console game still names it: rechecked at once, console only.
+        self.assertEqual(rows[1374680]["reference"], {"method": "igdb_console_steam_link_v1", "igdb_ids": [371097],
+                                                      "console_titles": ["Hazard Levels"], "title_match": "exact"})
+
+    def test_unreadable_twitch_profiles_change_nothing_and_a_missing_file_names_no_games(self):
+        self.run_refresh()
+        before = load_json(self.data / "steam_references.json")
+        (self.data / "twitch_profiles.json").write_text("{", encoding="utf-8")
+        report = self.run_refresh(FakeClient(self.items), now=NOW + timedelta(days=4))
+        self.assertEqual(report["stop_reason"], "twitch_profiles_unavailable")
+        self.assertEqual(load_json(self.data / "steam_references.json"), before)
+        (self.data / "twitch_profiles.json").unlink()
+        self.run_refresh(FakeClient(self.items), now=NOW + timedelta(days=4))
+        self.assertEqual([row["appid"] for row in load_json(self.data / "steam_references.json")["games"]], [500, 1374680])
+
+    def test_a_twitch_reference_must_name_its_twitch_games_well(self):
+        self.run_refresh()
+        document = load_json(self.data / "steam_references.json")
+        row = next(row for row in document["games"] if row["appid"] == 3669200)
+        for bad in ([], [415998825], ["0"], ["x"]):
+            with self.subTest(bad=bad):
+                self.assertFalse(valid_document({**document, "games": [{**row, "reference": {**row["reference"], "twitch_game_ids": bad}}]}))
 
 
 class RefreshTests(ReferenceData):
@@ -354,6 +478,21 @@ class ReferencePublicationTests(DatabaseFixture):
         self.assertEqual(self.remote_json("data/steam_reference_status.json")["checkpoints"], {})
         self.assertIn(500, replay.result["superseded_appids"])
         self.assertEqual(self.remote_paths("data/media/"), ["data/media/101.json"])
+
+    def test_twitch_references_follow_the_latest_twitch_profiles(self):
+        write_json(self.frontend / "data/twitch_profiles.json", profiles(profile("415998825", 410290, "Guildrun", 3669200)))
+        data = self.frontend / "data"
+        cli.refresh(data, client=FakeClient({500: browse(500, "KINGDOM HEARTS III + Re Mind (DLC)"),
+                                             3669200: browse(3669200, "Guildrun")}))
+        refresh_media.refresh(data, fetch=lambda appids, *_: {str(appid): media_item(appid) for appid in appids})
+        frozen = freeze(self.frontend, input_revision=self.revision())
+        self.assertEqual([row["appid"] for row in frozen["references"]["games"]], [500, 3669200])
+        # The Twitch game left the site's Twitch list meanwhile: its Steam version goes too.
+        write_json(self.other / "data/twitch_profiles.json", profiles())
+        self.push()
+        self.publish(frozen)
+        self.assertEqual([row["appid"] for row in self.remote_json("data/steam_references.json")["games"]], [500])
+        self.assertEqual(self.remote_paths("data/media/"), ["data/media/101.json", "data/media/500.json"])
 
     def test_malformed_frozen_references_are_rejected(self):
         frozen = self.prepare()

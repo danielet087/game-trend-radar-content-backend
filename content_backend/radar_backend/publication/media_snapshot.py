@@ -11,8 +11,8 @@ from radar_backend.domain.steam_media import (MANIFEST, MEDIA_DIR, MINIMUM_TIME,
 from radar_backend.domain.steam_store_facts import FACTS_FILE
 from radar_backend.domain.steam_store_facts import aware_time as facts_time
 from radar_backend.domain.steam_store_facts import valid_document as valid_facts_document
-from radar_backend.domain.steam_references import (CONSOLE_FILE, REFERENCES_FILE, console_links, current_records,
-                                                   references_document)
+from radar_backend.domain.steam_references import (CONSOLE_FILE, REFERENCES_FILE, TWITCH_FILE, current_records,
+                                                   reference_links, references_document)
 from radar_backend.domain.steam_references import STATUS_FILE as REFERENCE_STATUS_FILE
 from radar_backend.domain.steam_references import aware_time as reference_time
 from radar_backend.domain.steam_references import valid_document as valid_references_document
@@ -117,9 +117,10 @@ class FrozenMediaPublication:
             else:
                 document, outcome = incoming, "written"
         try:
-            links = console_links(load_json(data / CONSOLE_FILE))
+            twitch = data / TWITCH_FILE
+            links = reference_links(load_json(data / CONSOLE_FILE), load_json(twitch) if twitch.is_file() else None)
         except (OSError, ValueError, TypeError):
-            links = None  # Without the console catalog, keep what is published.
+            links = None  # Without the console catalog or the Twitch profiles, keep what is published.
         if document is not None and links is not None:
             kept = current_records(document["games"], links, steam, blocked)
             if kept != document["games"]:
