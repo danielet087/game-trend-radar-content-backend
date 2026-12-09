@@ -13,12 +13,21 @@ only exists while the console game is public (or the Twitch game keeps its
 profile), still names this product, the product is not already in the Steam
 catalog, every game naming it has the same title, and the product passes the
 same sexual-content screen.
+
+A Twitch game the Steam queue lists for its released free demo, while Steam
+gives only an estimate (the Steam backend's queue state, demo_listing,
+2026-12-07 the owner's approach A), carries that listing here
+(``reference.listing``, with the Twitch proof it was accepted on): the site
+lists it through this row, last among the upcoming games, with no day of its
+own. Its listing also names the product when no other game does.
 """
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 import re
 import unicodedata
+
+from radar_core.domain.twitch_admission import normalize_twitch_admission
 
 from radar_backend.domain.content import (STORE_PAGE, TAIPEI, exact_store_display_date, official_chinese_title,
                                           read_support, steam_asset_url)
@@ -114,6 +123,89 @@ def twitch_links(profiles: object) -> dict[int, list[dict]]:
         links.setdefault(appids[0], []).append({"igdb_id": profile["igdb_id"], "name_en": name.strip(),
                                                 "twitch_game_id": twitch_id})
     return {appid: sorted(rows, key=lambda row: int(row["twitch_game_id"])) for appid, rows in sorted(links.items())}
+
+
+LISTING_METHOD = "steam_demo_without_exact_date_v1"
+# Store Browse's display of a date it does not give in full, by the precision it stands for.
+LISTING_DISPLAYS = {"date_month": "month", "date_quarter": "quarter", "date_year": "year",
+                    "text_comingsoon": "unknown", "text_tba": "unknown"}
+LISTING_KEYS = ("method", "name", "release_raw", "release_precision", "release_start", "release_end",
+                "release_display_precision", "demo_appid", "verified_at")
+
+
+def valid_listing(listing: object, appid: int) -> bool:
+    """A demo listing as the Steam queue writes it, with the Twitch proof for this AppID."""
+    if not isinstance(listing, dict) or listing.get("method") != LISTING_METHOD:
+        return False
+    precision, start, end = listing.get("release_precision"), listing.get("release_start"), listing.get("release_end")
+    try:
+        first = date.fromisoformat(start) if start is not None else None
+        last = date.fromisoformat(end) if end is not None else None
+    except (TypeError, ValueError):
+        return False
+    dated = precision in {"month", "quarter", "year"}
+    proof = listing.get("twitch_admission")
+    return (LISTING_DISPLAYS.get(listing.get("release_display_precision")) == precision
+            and (first is not None and last is not None and first <= last if dated else first is None and last is None)
+            and isinstance(listing.get("release_raw"), str) and listing["release_raw"].strip() != ""
+            and isinstance(listing.get("name"), str) and listing["name"].strip() != ""
+            and type(listing.get("demo_appid")) is int and listing["demo_appid"] > 0
+            and aware_time(listing.get("verified_at")) is not None
+            and isinstance(proof, dict) and normalize_twitch_admission(proof, appid) == proof)
+
+
+def demo_listings(state: object) -> dict[int, dict]:
+    """AppID -> the public listing of each game the Steam queue accepted for its demo.
+
+    Read from the Steam backend's data/twitch_steam_import_state.json; raises
+    ValueError when it is malformed.
+    """
+    if not isinstance(state, dict) or not isinstance(state.get("games"), dict):
+        raise ValueError("Malformed Steam queue state")
+    result = {}
+    for key, row in state["games"].items():
+        if (not isinstance(key, str) or not key.isdigit() or int(key) <= 0 or not isinstance(row, dict)
+                or row.get("status") != "accepted" or not isinstance(row.get("demo_listing"), dict)):
+            continue
+        appid = int(key)
+        proof = normalize_twitch_admission(row.get("twitch_admission"), appid)
+        listing = {name: row["demo_listing"][name] for name in LISTING_KEYS if name in row["demo_listing"]}
+        listing["twitch_admission"] = proof
+        if row["demo_listing"].get("appid") == appid and valid_listing(listing, appid):
+            result[appid] = listing
+    return dict(sorted(result.items()))
+
+
+def listing_link(listing: dict) -> dict:
+    """The game a listing names, as a Twitch game's link (IGDB id, Steam title, Twitch id)."""
+    proof = listing["twitch_admission"]
+    return {"igdb_id": int(proof["igdb_id"]), "name_en": listing["name"].strip(),
+            "twitch_game_id": str(proof["twitch_game_id"])}
+
+
+def _with_listing(rows: list[dict] | None, listing: dict) -> list[dict]:
+    row = listing_link(listing)
+    rows = list(rows or [])
+    return rows if any(other.get("twitch_game_id") == row["twitch_game_id"] for other in rows) else [*rows, row]
+
+
+def with_listing_links(links: dict[int, list[dict]], listings: dict[int, dict]) -> dict[int, list[dict]]:
+    """The links, and each listed game no other link names with its Twitch id."""
+    result = {appid: list(rows) for appid, rows in links.items()}
+    for appid, listing in listings.items():
+        result[appid] = _with_listing(result.get(appid), listing)
+    return dict(sorted(result.items()))
+
+
+def with_listings(records: list[dict], listings: dict[int, dict]) -> list[dict]:
+    """Each row with the queue's latest listing for it, or none."""
+    result = []
+    for record in records:
+        reference = {key: value for key, value in record["reference"].items() if key != "listing"}
+        if record["appid"] in listings:
+            reference["listing"] = listings[record["appid"]]
+        result.append({**record, "reference": reference})
+    return result
 
 
 def reference_links(native: object, profiles: object | None) -> dict[int, list[dict]]:
@@ -297,6 +389,7 @@ def valid_record(record: object) -> bool:
     reference = record.get("reference")
     twitch = reference.get("twitch_game_ids", ["1"]) if isinstance(reference, dict) else None
     return (isinstance(reference, dict) and reference.get("method") == METHOD
+            and ("listing" not in reference or valid_listing(reference["listing"], record["appid"]))
             and isinstance(reference.get("igdb_ids"), list) and reference["igdb_ids"]
             and all(type(value) is int and value > 0 for value in reference["igdb_ids"])
             and isinstance(twitch, list) and twitch
@@ -320,11 +413,13 @@ def references_document(records: list[dict], generated_at: str) -> dict:
 
 
 def current_records(records: list[dict], links: dict[int, list[dict]], catalog: set[int], blocked: set[int]) -> list[dict]:
-    """Records still justified by the latest console catalog, Twitch profiles and Steam catalog."""
+    """Records still justified by the latest console catalog, Twitch profiles and Steam catalog
+    (a listed row also by its own listing)."""
     kept = []
     for record in records:
         appid = record["appid"]
-        rows = links.get(appid)
+        listing = record["reference"].get("listing")
+        rows = _with_listing(links.get(appid), listing) if valid_listing(listing, appid) else links.get(appid)
         if (rows and appid not in catalog and appid not in blocked
                 and {key: record["reference"][key] for key in LINK_KEYS if key in record["reference"]} == link_fields(rows)):
             kept.append(record)

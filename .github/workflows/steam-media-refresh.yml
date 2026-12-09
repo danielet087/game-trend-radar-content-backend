@@ -56,13 +56,14 @@ jobs:
           python -m pip install --disable-pip-version-check -r content_backend/requirements.txt
           PYTHONPATH=content_backend python -m unittest discover -s content_backend -p 'test_*.py' -q
       - name: Load authoritative database inputs and establish collection baseline
-        run: PYTHONPATH=content_backend python -m radar_backend.jobs.prepare_state --frontend frontend
+        run: PYTHONPATH=content_backend python -m radar_backend.jobs.prepare_state --frontend frontend --listings backend
       - name: Validate catalog before media-only writes
         run: PYTHONPATH=content_backend python -m radar_backend.jobs.publish_content validate --frontend frontend
       - name: Refresh the Steam versions of console games
         run: |
           PYTHONPATH=content_backend python -u content_backend/refresh_references.py \
-            --data-dir frontend/data --max-games 60 --max-seconds 150
+            --data-dir frontend/data --max-games 60 --max-seconds 150 \
+            --listings backend/data/twitch_steam_import_state.json
       - name: Collect due media in 50-game Store Browse batches
         run: |
           PYTHONPATH=content_backend python -u content_backend/refresh_media.py \
