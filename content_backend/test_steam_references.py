@@ -501,3 +501,137 @@ class ReferencePublicationTests(DatabaseFixture):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def proof(appid, twitch_id, igdb_id):
+    return {"schema_version": 1, "method": "twitch_igdb_external_steam_v1", "appid": appid,
+            "twitch_game_id": twitch_id, "igdb_id": str(igdb_id), "checked_at": "2026-11-18T09:00:00Z",
+            "source_frontend_commit": "b" * 40,
+            "source_enrollment": {"source": "igdb_first_release_date", "observed_at": "2026-11-17T08:00:00Z",
+                                  "viewer_count": 8000, "min_viewers": 7000}}
+
+
+def queue_row(appid, twitch_id, igdb_id, name, *, status="accepted", **listing):
+    value = {"method": "steam_demo_without_exact_date_v1", "appid": appid, "name": name,
+             "release_raw": "2027 第 1 季", "release_precision": "quarter", "release_start": "2027-01-01",
+             "release_end": "2027-03-31", "release_display_precision": "date_quarter", "demo_appid": 9001,
+             "verified_at": "2026-11-19T01:00:00Z", **listing}
+    return {"status": status, "reason": "steam_demo_listed", "twitch_admission": proof(appid, twitch_id, igdb_id),
+            "demo_listing": value}
+
+
+class DemoListingTests(TwitchRefreshTests):
+    """Twitch games the Steam queue lists for a released free demo without an exact day (2026-12-09)."""
+
+    def setUp(self):
+        super().setUp()
+        self.state = self.data.parent / "queue_state.json"
+        self.items[4272560] = browse(4272560, "BREAKOUT BABY", coming_soon=True, display="date_quarter")
+        self.detail_rows = {4272560: details(4272560, date="2027 第 1 季", coming_soon=True)}
+        self.write_state({"3669200": queue_row(3669200, "415998825", 410290, "Guildrun"),
+                          "4272560": queue_row(4272560, "250350212", 413175, "BREAKOUT BABY"),
+                          "123": queue_row(123, "1", 1, "Waiting", status="pending")})
+
+    def write_state(self, games):
+        write_json(self.state, {"schema_version": 1, "games": games})
+
+    def refresh_listed(self, now=NOW, path=None):
+        return cli.refresh(self.data, now=now, client=FakeClient(self.items, self.detail_rows),
+                           listings_path=path or self.state)
+
+    def rows(self):
+        return {row["appid"]: row for row in load_json(self.data / "steam_references.json")["games"]}
+
+    def test_a_listed_game_carries_its_listing_and_names_its_product(self):
+        report = self.refresh_listed()
+        rows = self.rows()
+        listing = rows[3669200]["reference"]["listing"]
+        self.assertEqual(listing["release_raw"], "2027 第 1 季")
+        self.assertEqual(listing["twitch_admission"], proof(3669200, "415998825", 410290))
+        self.assertNotIn("appid", listing)
+        # The Twitch profile already names it: the same links as without a listing.
+        self.assertEqual(rows[3669200]["reference"]["twitch_game_ids"], ["415998825"])
+        self.assertEqual(rows[3669200]["reference"]["twitch_titles"], ["Guildrun"])
+        # No other game names BREAKOUT BABY: its listing does.
+        self.assertEqual(rows[4272560]["reference"]["twitch_game_ids"], ["250350212"])
+        self.assertEqual(rows[4272560]["reference"]["igdb_ids"], [413175])
+        self.assertIsNone(rows[4272560]["release_start"])
+        self.assertTrue(rows[4272560]["release_coming_soon"])
+        # Only listed rows carry a listing; a pending queue row lists nothing.
+        self.assertNotIn("listing", rows[292030]["reference"])
+        self.assertEqual(report["listed_appids"], [3669200, 4272560])
+        self.assertEqual(report["listed_reference_appids"], [3669200, 4272560])
+        self.assertTrue(valid_document(load_json(self.data / "steam_references.json")))
+
+    def test_a_listing_follows_the_queue_and_survives_an_unreadable_state(self):
+        self.refresh_listed()
+        self.state.write_text("{", encoding="utf-8")
+        report = self.refresh_listed(NOW + timedelta(days=4))
+        self.assertEqual(report["listing_state"], "unreadable")
+        self.assertEqual(sorted(appid for appid, row in self.rows().items() if "listing" in row["reference"]),
+                         [3669200, 4272560])
+        # The queue gives Guildrun a day and drops BREAKOUT BABY's demo.
+        self.write_state({"3669200": {**queue_row(3669200, "415998825", 410290, "Guildrun"), "demo_listing": None}})
+        self.refresh_listed(NOW + timedelta(days=4, hours=1))
+        rows = self.rows()
+        self.assertNotIn("listing", rows[3669200]["reference"])
+        self.assertNotIn(4272560, rows)
+
+    def test_publication_keeps_a_row_only_its_listing_names(self):
+        self.refresh_listed()
+        records = load_json(self.data / "steam_references.json")["games"]
+        links = reference_links(load_json(self.data / "nintendo_upcoming.json"), load_json(self.data / "twitch_profiles.json"))
+        kept = current_records(records, links, set(), set())
+        self.assertEqual([row["appid"] for row in kept], [row["appid"] for row in records])
+        unlisted = [{**row, "reference": {key: value for key, value in row["reference"].items() if key != "listing"}}
+                    for row in records]
+        self.assertNotIn(4272560, [row["appid"] for row in current_records(unlisted, links, set(), set())])
+
+    def test_only_complete_listings_are_published(self):
+        self.refresh_listed()
+        document = load_json(self.data / "steam_references.json")
+        row = next(row for row in document["games"] if row["appid"] == 4272560)
+        listing = row["reference"]["listing"]
+        for bad in ({"method": "other"}, {"release_start": None}, {"release_end": "2026-12-31"},
+                    {"release_precision": "unknown"}, {"release_display_precision": "date_year"},
+                    {"demo_appid": 0}, {"release_raw": " "}, {"verified_at": "yesterday"},
+                    {"twitch_admission": proof(1, "250350212", 413175)}):
+            with self.subTest(bad=bad):
+                broken = {**row, "reference": {**row["reference"], "listing": {**listing, **bad}}}
+                self.assertFalse(valid_document({**document, "games": [broken]}))
+        soon = {**listing, "release_raw": "即將推出", "release_precision": "unknown", "release_start": None,
+                "release_end": None, "release_display_precision": "text_comingsoon"}
+        self.assertTrue(valid_document({**document, "games": [{**row, "reference": {**row["reference"], "listing": soon}}]}))
+
+    def test_queue_state_reading(self):
+        from radar_backend.domain.steam_references import demo_listings
+        state = {"games": {"3669200": queue_row(3669200, "415998825", 410290, "Guildrun"),
+                           "5": queue_row(5, "5", 5, "Wrong proof"), "6": queue_row(6, "6", 6, "Pending", status="pending"),
+                           "7": {"status": "accepted", "twitch_admission": proof(7, "7", 7)}}}
+        state["games"]["5"]["twitch_admission"]["appid"] = 50
+        self.assertEqual(list(demo_listings(state)), [3669200])
+        for bad in (None, {}, {"games": []}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                demo_listings(bad)
+
+
+class PrepareListingsTests(unittest.TestCase):
+    def test_the_queue_state_is_written_beside_the_master(self):
+        from radar_backend.jobs import prepare_state
+
+        class Storage:
+            def __init__(self):
+                self.calls = []
+
+            def read_files(self, source, paths):
+                self.calls.append((source, list(paths)))
+                return {"revision": "r" * 64}, {path: b'{"schema_version": 1, "games": {}}' for path in paths}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            storage = Storage()
+            result = prepare_state.prepare(Path(tmp) / "frontend", listings=Path(tmp) / "backend", storage=storage,
+                                           hydrate=lambda folder, source: {"revision": "f", "generation": 1})
+            self.assertEqual(storage.calls, [(prepare_state.BACKEND, [prepare_state.QUEUE_STATE])])
+            self.assertEqual(load_json(Path(tmp) / "backend" / prepare_state.QUEUE_STATE), {"schema_version": 1, "games": {}})
+            self.assertEqual(result["queue_state_revision"], "r" * 64)
+            self.assertNotIn("master_revision", result)

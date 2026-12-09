@@ -11,6 +11,11 @@ product (data/twitch_profiles.json, 2026-12-08). Products already in the Steam
 catalog, excluded by the adult audit, failing the content screen, not a game
 or titled as something else get no reference row; the run's report names each
 product it checked with its outcome.
+
+With --listings (the Steam backend's queue state), a Twitch game the Steam
+queue lists for its released free demo without an exact day (2026-12-09)
+carries that listing on its row, and its listing names the product when no
+other game does. An unreadable queue state changes no listing.
 """
 from __future__ import annotations
 
@@ -28,9 +33,10 @@ from radar_backend.adapters import steam_store
 from radar_backend.domain.content import APPDETAILS, STORE_BROWSE, taxonomy_fields
 from radar_backend.domain.steam_references import (CONSOLE_FILE, REFERENCES_FILE, RETRY_DELAY, STATUS_FILE,
                                                    TWITCH_FILE, TwitchProfilesUnavailable, current_records,
-                                                   due_at, link_signature,
+                                                   demo_listings, due_at, link_signature,
                                                    reference_links, reference_record, references_document,
-                                                   timestamp, title_match, valid_document)
+                                                   timestamp, title_match, valid_document, with_listing_links,
+                                                   with_listings)
 from radar_backend.domain.steam_taxonomy import TAG_LIST
 from radar_backend.publication import catalog
 from radar_backend.publication.content_snapshot import strict_catalog
@@ -185,8 +191,16 @@ def load_links(data_dir: Path) -> dict[int, list[dict]]:
     return reference_links(load_json(data_dir / CONSOLE_FILE), profiles)
 
 
+def load_listings(path: Path | None) -> dict[int, dict] | None:
+    """The Steam queue's demo listings; None without a file or when it cannot be read."""
+    try:
+        return demo_listings(load_json(path)) if path is not None and path.is_file() else None
+    except (OSError, ValueError, TypeError):
+        return None
+
+
 def refresh(data_dir: Path, *, max_games: int = 60, max_seconds: int = 150, now: datetime | None = None,
-            client=None, monotonic=time.monotonic) -> dict:
+            client=None, monotonic=time.monotonic, listings_path: Path | None = None) -> dict:
     strict_catalog(data_dir, require_index=True)
     now = now or datetime.now(timezone.utc)
     blocked = catalog.excluded_public_appids(data_dir)
@@ -208,8 +222,13 @@ def refresh(data_dir: Path, *, max_games: int = 60, max_seconds: int = 150, now:
         write_json(status_path, report)
         print(json.dumps({key: value for key, value in report.items() if key != "checkpoints"}), flush=True)
         return report
+    listings = load_listings(listings_path)
+    links = with_listing_links(links, listings or {})
     candidates = {appid: rows for appid, rows in links.items() if appid not in steam and appid not in blocked}
-    records = {row["appid"]: row for row in current_records((previous or {}).get("games", []), links, steam, blocked)}
+    # A row stays only for what names it now: a listing the queue dropped no longer does.
+    published = (previous or {}).get("games", [])
+    records = {row["appid"]: row for row in current_records(
+        published if listings is None else with_listings(published, listings), links, steam, blocked)}
     checkpoints = {key: value for key, value in (prior_status.get("checkpoints") or {}).items()
                    if key.isdigit() and int(key) in candidates and isinstance(value, dict)}
     deadlines = {appid: due_at(checkpoints.get(str(appid), {}), rows, appid in records)
@@ -260,7 +279,11 @@ def refresh(data_dir: Path, *, max_games: int = 60, max_seconds: int = 150, now:
             records[appid] = record
         else:
             records.pop(appid, None)
-    document = references_document(list(records.values()), timestamp(now))
+    # Without a readable queue state each row keeps the listing it had.
+    published = {row["appid"]: row["reference"]["listing"] for row in (previous or {}).get("games", [])
+                 if "listing" in row["reference"]}
+    document = references_document(with_listings(list(records.values()), published if listings is None else listings),
+                                   timestamp(now))
     changed = previous is None or previous["games"] != document["games"]
     if changed:
         write_compact(references_path, document)
@@ -274,6 +297,12 @@ def refresh(data_dir: Path, *, max_games: int = 60, max_seconds: int = 150, now:
     report = {"schema_version": 1, "generated_at": timestamp(now), "checkpoints": checkpoints,
               "linked_count": len(links), "candidate_count": len(candidates), "reference_count": len(records),
               "twitch_candidate_count": len(twitch), "twitch_reference_count": len(twitch & set(records)),
+              # Games the Steam queue lists for their demo, and which of them have a row to show them by.
+              "listing_state": "unreadable" if listings is None and listings_path is not None else
+                               "none" if listings is None else "read",
+              "listed_appids": sorted(listings or {}),
+              "listed_reference_appids": sorted(row["appid"] for row in document["games"]
+                                                if "listing" in row["reference"]),
               "due_count": len(due), "checked_appids": sorted(outcomes), "outcome_counts": dict(sorted(counts.items())),
               # Each product this run checked, with the games naming it (the owner's list of failures).
               "checked": [{"appid": appid, "outcome": outcomes[appid],
@@ -295,12 +324,13 @@ def main():
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--max-games", type=int, default=60)
     parser.add_argument("--max-seconds", type=int, default=150)
+    parser.add_argument("--listings", type=Path, help="the Steam backend's data/twitch_steam_import_state.json")
     args = parser.parse_args()
     if not (args.data_dir / "games").is_dir():
         parser.error("data-dir must contain the existing published games directory")
     if args.max_games < 1 or args.max_seconds < 1:
         parser.error("budgets must be positive")
-    refresh(args.data_dir, max_games=args.max_games, max_seconds=args.max_seconds)
+    refresh(args.data_dir, max_games=args.max_games, max_seconds=args.max_seconds, listings_path=args.listings)
 
 
 if __name__ == "__main__":
