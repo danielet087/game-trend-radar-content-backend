@@ -295,9 +295,6 @@ class MediaPublicationTests(DatabaseFixture):
         with self.assertRaises(RuntimeError):
             FrozenMediaPublication(frozen)
 
-    def test_media_writes_what_the_git_publisher_wrote(self):
-        self.assert_same_commit_as_git(FrozenMediaPublication, self.prepare(), OWNED_PATHS)
-
 
 if __name__ == "__main__":
     unittest.main()

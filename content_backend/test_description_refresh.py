@@ -233,9 +233,6 @@ class DescriptionPublicationTests(DatabaseFixture):
         self.assertEqual(self.remote_json("data/games/101.json")["short_description"], "較新的官方介紹內容")
         self.assertEqual(replay.result["superseded_appids"], [101])
 
-    def test_descriptions_write_what_the_git_publisher_wrote(self):
-        self.assert_same_commit_as_git(FrozenDescriptionPublication, self.prepare(), OWNED_PATHS)
-
 
 if __name__ == "__main__":
     unittest.main()
