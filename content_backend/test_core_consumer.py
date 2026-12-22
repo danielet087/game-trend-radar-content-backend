@@ -38,8 +38,7 @@ class CoreConsumerTests(unittest.TestCase):
             checked_out = {line.strip() for line in sparse.splitlines() if line.strip()}
             required = {
                 "requirements-core.txt",
-                ".github/workflows/steam-content-enrichment-dispatch.yml",
-                ".github/workflows/steam-catalog-reconcile.yml",
+                ".github/workflows/",
             }
             self.assertTrue(required <= checked_out, required - checked_out)
 

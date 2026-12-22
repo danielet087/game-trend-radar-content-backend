@@ -635,6 +635,15 @@ class WorkflowPublicationTests(unittest.TestCase):
                    if re.search(r"(?m)^  push:", path.read_text())}
         self.assertEqual(started, {"test-steam-content-publication.yml"})
 
+    def test_a_partial_checkout_that_runs_the_tests_has_every_workflow(self):
+        # The tests above read the whole folder; without it they fail inside the scheduled jobs only.
+        root = Path(__file__).resolve().parents[1]
+        for path in sorted((root / ".github/workflows").glob("*.yml")):
+            text = path.read_text()
+            if "sparse-checkout: |" in text and "unittest discover" in text:
+                with self.subTest(workflow=path.name):
+                    self.assertIn("            .github/workflows/\n", text)
+
 
 if __name__ == "__main__":
     unittest.main()
