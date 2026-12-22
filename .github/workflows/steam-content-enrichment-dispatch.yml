@@ -55,8 +55,7 @@ jobs:
           sparse-checkout: |
             content_backend/
             requirements-core.txt
-            .github/workflows/steam-content-enrichment-dispatch.yml
-            .github/workflows/steam-catalog-reconcile.yml
+            .github/workflows/
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
