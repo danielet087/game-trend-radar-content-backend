@@ -101,5 +101,5 @@ Publication 的 shard 掃描與 state 的 JSON 存取屬外層發布／保存責
 
 - `prepare_state` 用 radar-core 的 `hydrate_directory` 把前端來源的最新資料庫快照寫進一般資料夾（不再 clone 前端）；資料夾的 `.radar-workspace.json` 記下每個檔的摘要，凍結時 `changed_paths` 跟它比對，取代 `git status`。範圍外的改動、symlink、沒從資料庫寫入的資料夾一律拒絕。
 - 四支發布（簡介、影音、對帳、內容補完）在 `RUNNER_TEMP` 的暫存資料夾用 `DatabaseWorkspace` 重播凍結批次，以世代檢查寫回；不 clone、不 push，不需要 `FRONTEND_REPO_TOKEN`。對帳也不再 clone 後端，主清單由 `prepare_state` 從資料庫寫入。
-- 測試改用 SQLite（前端來源關掉 Git 投影，跟正式一樣）；同一批凍結資料經舊的 Git 發布與新的工作目錄寫進資料庫的內容逐項相同（head、檔案、operation 紀錄、收據）。
+- 測試改用 SQLite（前端來源關掉 Git 投影，跟正式一樣）；換寫法時比對過，同一批凍結資料經舊的 Git 發布與新的工作目錄寫進資料庫的內容逐項相同（比對測試 2026-12 隨舊寫法移除）。
 - workflow 拿掉 `RADAR_DATABASE_PRIMARY`、`RADAR_DATABASE_MIGRATION_PAUSE`；跑離線測試那一步清空 Turso 設定。

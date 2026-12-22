@@ -9,12 +9,11 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from radar_core.publication import PublicationError, SubprocessGitRepository, publish_with_retry, snapshot_revision
+from radar_core.publication import PublicationError, publish_with_retry, snapshot_revision
 from radar_core.storage import data_home, documents, primary, primary_store
 from radar_core.storage.sql import SqliteClient, StorageError
 from radar_core.storage.workspace import BASELINE, DatabaseWorkspace, hydrate_directory
@@ -52,15 +51,6 @@ def record(appid, **changes):
 def files_in(root):
     return {path.relative_to(root).as_posix(): path.read_bytes() for path in root.rglob("*")
             if path.is_file() and path.name != BASELINE}
-
-
-def commits(database):
-    """Everything a publication leaves in the database, for comparing two writers."""
-    head, files = primary_store.read_files(database, SOURCE)
-    operations = [(row["operation_id"], row["payload_revision"], row["change_manifest_json"],
-                   row["deleted_json"], row["delivery_target"], row["generation"])
-                  for row in database.execute("SELECT * FROM radar_operations ORDER BY generation")]
-    return (head["generation"], head["revision"], head["manifest_digest"]), files, operations
 
 
 class DatabaseFixture(unittest.TestCase):
@@ -156,37 +146,6 @@ class DatabaseFixture(unittest.TestCase):
             payload_revision=replay.payload_revision, max_attempts=attempts,
         )
         return receipt, replay
-
-    def assert_same_commit_as_git(self, replay_class, frozen, paths):
-        """The Git publisher (before 2026-12-02) and the workspace write the same database commit."""
-        remote, code, checkout = self.root / "remote.git", self.root / "code", self.root / "checkout"
-
-        def git(cwd, *args):
-            subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
-                           cwd=cwd, check=True, capture_output=True)
-
-        # Like the frontend repository since 11-25: code only, the data lives in the database.
-        git(self.root, "init", "--bare", "--initial-branch=main", str(remote))
-        git(self.root, "init", "--initial-branch=main", str(code))
-        (code / "README.md").write_text("application code only\n")
-        git(code, "add", ".")
-        git(code, "commit", "-m", "initial")
-        git(code, "push", str(remote), "HEAD:main")
-        git(self.root, "clone", str(remote), str(checkout))
-        git_database = self.database_with(self.seed)
-
-        def publish(repository):
-            replay = replay_class(copy.deepcopy(frozen))
-            return publish_with_retry(repository, replay, paths=paths, message="Frozen batch",
-                                      input_revision=frozen["input_revision"],
-                                      payload_revision=replay.payload_revision, max_attempts=2)
-
-        through_git = publish(SubprocessGitRepository(
-            checkout, disposable_checkout=True, primary=primary.GitPrimary(SOURCE, git_database)))
-        through_database = publish(self.workspace())
-        self.assertTrue(through_database.changed)
-        self.assertEqual(through_git.to_dict(), through_database.to_dict())
-        self.assertEqual(commits(git_database), commits(self.database))
 
 
 class ContentPublicationTests(DatabaseFixture):
@@ -474,21 +433,6 @@ class ContentPublicationTests(DatabaseFixture):
             self.run_cli("publish", "--frozen", str(path), "--receipt", str(path))
         self.assertEqual(path.read_text(), original)
 
-    def test_enrichment_writes_what_the_git_publisher_wrote(self):
-        self.assert_same_commit_as_git(FrozenContentPublication, self.freeze(), OWNED_PATHS)
-
-    def test_reconciliation_writes_what_the_git_publisher_wrote(self):
-        master = self.root / "master.json"
-        write_json(master, {"games": [record(101), record(456)]})
-        catalog.upsert_sharded(self.frontend / "data", record(456), "2099-01-01")
-        write_json(self.frontend / "data/content_refresh_status.json",
-                   {"complete": True, "failures": {}, "pending_enrichment": {}, "generated_at": CHECKED,
-                    "attempted": 1, "enriched": 1, "pending_count": 0})
-        frozen = freeze_reconciliation(self.frontend, master_path=master, input_revision=self.revision(),
-                                       source_revision="a" * 40)
-        self.assertEqual([row["appid"] for row in frozen["records"]], [456])
-        self.assert_same_commit_as_git(FrozenContentPublication, frozen, OWNED_PATHS)
-
     def test_present_corrupt_catalog_documents_fail_closed(self):
         for name in ("games/101.json", "calendar/2099-01.json", "index.json", "catalog.json", "lists/upcoming.json"):
             with self.subTest(name=name):
@@ -684,6 +628,12 @@ class WorkflowPublicationTests(unittest.TestCase):
                     if "unittest discover" in step and "TURSO_DATABASE_URL" in text:
                         self.assertIn("TURSO_DATABASE_URL: ''", step)
                         self.assertIn("TURSO_AUTH_TOKEN: ''", step)
+
+    def test_a_merge_starts_only_the_tests(self):
+        root = Path(__file__).resolve().parents[1]
+        started = {path.name for path in (root / ".github/workflows").glob("*.yml")
+                   if re.search(r"(?m)^  push:", path.read_text())}
+        self.assertEqual(started, {"test-steam-content-publication.yml"})
 
 
 if __name__ == "__main__":

@@ -9,17 +9,6 @@ on:
   workflow_run:
     workflows: ["Refresh Steam Chinese descriptions", "Steam qualified game content enrichment"]
     types: [completed]
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/steam-media-refresh.yml
-      - content_backend/refresh_media.py
-      - content_backend/refresh_references.py
-      - content_backend/radar_backend/domain/steam_references.py
-      - content_backend/radar_backend/domain/steam_media.py
-      - content_backend/radar_backend/domain/steam_store_facts.py
-      - content_backend/radar_backend/publication/media_snapshot.py
-      - content_backend/radar_backend/jobs/publish_media.py
   workflow_dispatch:
     inputs:
       trigger_source:

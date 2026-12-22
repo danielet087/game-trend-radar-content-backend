@@ -1,17 +1,6 @@
 name: Refresh Steam Chinese descriptions
 run-name: "Steam descriptions | slot=${{ inputs.target_slot || 'manual' }} | source=${{ inputs.trigger_source || github.event_name }}"
 on:
-  push:
-    branches: [main]
-    paths:
-      - .github/workflows/steam-description-refresh.yml
-      - content_backend/localize_descriptions.py
-      - content_backend/radar_backend/domain/description_refresh.py
-      - content_backend/radar_backend/domain/localized_descriptions.py
-      - content_backend/radar_backend/adapters/localized_descriptions.py
-      - content_backend/radar_backend/application/localized_descriptions.py
-      - content_backend/radar_backend/jobs/publish_descriptions.py
-      - content_backend/radar_backend/publication/description_snapshot.py
   workflow_dispatch:
     inputs:
       target_slot:
