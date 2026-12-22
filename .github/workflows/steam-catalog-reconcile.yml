@@ -67,18 +67,23 @@ jobs:
             --cache-dir "$RUNNER_TEMP/steam-content-cache"
 
       - name: Freeze validated reconciliation batch
+        env:
+          MASTER_REVISION: ${{ steps.state.outputs.master_revision }}
         run: |
           PYTHONPATH=content_backend python -m radar_backend.jobs.publish_content freeze-reconciliation \
             --frontend frontend --master backend/data/steam_upcoming_master.json \
-            --source-revision "${{ steps.state.outputs.master_revision }}" \
+            --source-revision "$MASTER_REVISION" \
             --output "$RUNNER_TEMP/steam-content-batch.json"
 
       - name: Publish frozen reconciliation against latest frontend
+        env:
+          # Free text from whoever dispatches the run: never written into the command itself.
+          TARGET_SLOT: ${{ inputs.target_slot }}
         run: |
           PYTHONPATH=content_backend python -m radar_backend.jobs.publish_content publish \
             --frozen "$RUNNER_TEMP/steam-content-batch.json" \
             --receipt "$RUNNER_TEMP/steam-content-publication.json" \
-            --target-slot "${{ inputs.target_slot }}"
+            --target-slot "$TARGET_SLOT"
 
       - name: Preserve publication receipt
         if: always()
