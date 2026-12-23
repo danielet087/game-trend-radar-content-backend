@@ -106,6 +106,9 @@ jobs:
                   output.write(f"- 有 Demo：{len(result.get('facts_demo_appids') or [])} 款；"
                                f"這輪新查 {result.get('facts_demo_count')} 個 Demo，"
                                f"讀不到 {len(result.get('facts_demo_failed_appids') or [])} 款\n")
+                  output.write(f"- 語言、TAG 跟 Steam 不一樣，已更新：{len(result.get('labels_updated_appids') or [])} 款；"
+                               f"留到下一輪 {result.get('labels_pending_count')} 款，"
+                               f"TAG 名稱讀不到 {len(result.get('labels_unread_appids') or [])} 款\n")
                   output.write(f"- 主機遊戲的 Steam 版：{result.get('reference_count')} 款，發布：{result.get('references')}\n")
           PY
 
