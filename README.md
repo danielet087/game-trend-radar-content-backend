@@ -79,13 +79,13 @@ python content_backend/localize_descriptions.py --data-dir /path/to/frontend/dat
 - **排程**：`steam-media-refresh.yml` 跟在簡介更新之後跑（`workflow_run`），每款新收錄遊戲的內容補完（`Steam qualified game content enrichment`）之後也跑一次，所以新遊戲在下一次整點部署就有媒體檔；合併到 main 時也會跑一次。用台灣 Store Browse 一次查 50 款，還沒到期的遊戲不會重抓。
 - **回查**：每週回查一次。內容沒變就只更新 `media_refresh_status.json` 的檢查時間，不改媒體檔。失敗或 Steam 沒回這款時保留舊檔，6 小時後重試；429 會停止當輪。
 - **移除**：遊戲離開目錄或被成人審核排除時，下一輪移除它的媒體檔。
-- **發布**：用共用 `publish_with_retry` 重播已凍結的媒體檔，只動 `data/media/`、狀態檔與 `data/publication/steam_media.json`。主線上若已有較新的媒體檔，以較新的為準。沒有到期也沒有移除時跳過發布，不製造 commit。
+- **發布**：用共用 `publish_with_retry` 重播已凍結的媒體檔，只動 `data/media/`、狀態檔與 `data/publication/steam_media.json`（語言或 TAG 有變時還有那幾款的目錄紀錄，見下一節）。主線上若已有較新的媒體檔，以較新的為準。沒有到期也沒有移除時跳過發布，不製造 commit。
 
 ```sh
 python content_backend/refresh_media.py --data-dir /path/to/frontend/data --max-games 300 --max-seconds 300
 ```
 
-## 售價、分級、Steam Deck、提前玩、搶先體驗、上市時間與 Demo（`data/store_facts.json`）
+## 售價、分級、Steam Deck、提前玩、搶先體驗、上市時間、Demo（`data/store_facts.json`）與語言、TAG
 
 同一個工作每一輪都查全部遊戲（台灣 Store Browse，一次 50 款）：售價與特價、台灣分級、Steam Deck 狀態、Steam 的 **Advance Access**（買部分版本可以在正式上市前先玩，https://partner.steamgames.com/doc/store/advancedaccess）、**搶先體驗**、Steam **現在的上市時間**，以及有沒有 **Demo**（免費試玩版）。每款記下 Steam 最後確認的時間。
 
@@ -94,6 +94,7 @@ python content_backend/refresh_media.py --data-dir /path/to/frontend/data --max-
 - **上市時間**：存成 `release: {at, coming_soon, display}`。`at` 是 Steam 現在的上市時間（`release.steam_release_date`），`coming_soon` 是還沒上市（Steam 沒說時是 `null`），`display` 是商店怎麼顯示日期（`date_full` 是完整日期；`date_month`、`date_quarter`、`date_year`、`text_comingsoon`、`text_tba` 是只有月份、季、年或文字）。Steam 後端每天拿它跟目錄比，延期或提早上市的遊戲當天就改，不用多查 Steam。
 - **搶先體驗**：搶先體驗是另一次上市，大家都能玩，正式上市可能隔一兩年。Steam 的上市資料有 `release.is_early_access`（現在是不是搶先體驗）和 `release.release_from_early_access_date`（結束搶先體驗、正式上市的時間）。存成 `early_access: {active, started_at, full_release_at}`：搶先體驗中時，`started_at` 是 Steam 上市日；結束後 Steam 上市日會變成正式上市日，所以開始時間沿用上次的紀錄（或 `original_steam_release_date`），Steam 沒給正式上市時間時就用新的 Steam 上市日。從來不是搶先體驗的遊戲是 `null`。
 - **Demo**：Steam 跟遊戲一起列出的試玩版（`related_items.demo_appid`；Store Browse 只列已經推出的 Demo，有時同一個列兩次）。Demo 是另一個 App，上架時間是它自己的 `release.steam_release_date`：第一次看到時查一次（一輪通常 0～1 個請求），存成 `demo: {appid, released_at}`，之後 Steam 還列著同一個 Demo 就沿用；查不到下一輪再查。Steam 不再列出就是 `null`。網站的月曆在 Demo 上架那天標 Demo，遊戲頁寫有 Demo 可以試玩，開台選題的快上市卡片提醒上市前的實況可能是在玩 Demo。
+- **語言和 TAG**（2026-12-23 起，擁有者同意定期更新）：同一個請求順便問支援語言和 TAG（`include_supported_languages`、`include_tag_count`），不多發請求。跟目錄裡的不一樣才改那款的單款紀錄、月份檔和 catalog，只動語言和 TAG 這幾欄；在這之前，上市後的遊戲平常不會再讀這兩樣。Steam 沒回這兩個清單時保留原來的。有 TAG 不一樣的那一輪會多問一次官方標籤字典（英文、繁中各一次）；讀不到就只先改語言，TAG 下一輪再改。一輪最多改 100 款，其餘下一輪接著改。發布時以最新的紀錄為底，這段時間整款重讀過的遊戲不覆蓋。這幾款列在狀態檔的 `labels_updated_appids`。
 
 ## 主機遊戲與 Twitch 遊戲的 Steam 版（`data/steam_references.json`）
 

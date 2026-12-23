@@ -2,12 +2,13 @@
 
 python content_backend/refresh_media.py --data-dir /path/to/frontend/data
 
-Only data/media/, data/store_facts.json and the status file are written. A
-game gets a media file within one run of entering the catalog, is re-checked
-weekly, and loses its file when it leaves the catalog or is excluded. Price,
-CSRR rating, Steam Deck status, Advance Access and demos are checked for every
-game on every run; for Advance Access the edition packages of coming-soon games
-are read as well, and a demo Steam newly lists is read once for when it went up.
+Written are data/media/, data/store_facts.json, the status file, and the
+languages and tags of data/games/. A game gets a media file within one run of
+entering the catalog, is re-checked weekly, and loses its file when it leaves
+the catalog or is excluded. Price, CSRR rating, Steam Deck status, Advance
+Access, demos, languages and tags are checked for every game on every run; for
+Advance Access the edition packages of coming-soon games are read as well, and
+a demo Steam newly lists is read once for when it went up.
 The Steam versions of console games (data/steam_references.json) are treated
 the same way, so their game pages are built on the Steam version too.
 """
@@ -22,6 +23,7 @@ import time
 import requests
 
 from radar_backend.adapters.content_helpers import STORE_BROWSE, SteamRateLimit, request_json
+from radar_backend.domain.content import taxonomy_fields
 from radar_backend.domain.steam_media import (MEDIA_DIR, RETRY_DELAY, SCHEMA_VERSION, STATUS_FILE, due_at,
                                               media_content, media_document, retry_pending, same_content,
                                               timestamp, valid_document)
@@ -31,15 +33,19 @@ from radar_backend.domain.steam_store_facts import (FACTS_FILE, aware_time, comi
 from radar_backend.domain.steam_store_facts import valid_document as valid_facts_document
 from radar_backend.domain.steam_references import REFERENCES_FILE
 from radar_backend.domain.steam_references import valid_document as valid_references_document
+from radar_backend.domain.store_labels import LABEL_KEYS, TAG_LIMIT, changed_languages, tags_changed
 from radar_backend.publication import catalog
 from radar_backend.publication.content_snapshot import strict_catalog
 from radar_backend.state.json_documents import load_json, write_json
+from refresh_references import SteamClient, store_taxonomy
 
 BATCH_SIZE = 50
+# The first runs catch up on hundreds of games; one publication stays small.
+MAX_LABEL_UPDATES = 100
 DATA_REQUEST = {"include_assets": True, "include_screenshots": True, "include_trailers": True,
                 "include_basic_info": True}
 FACTS_REQUEST = {"include_ratings": True, "include_platforms": True, "include_all_purchase_options": True,
-                 "include_release": True}
+                 "include_release": True, "include_supported_languages": True, "include_tag_count": TAG_LIMIT}
 PACKAGE_REQUEST = {"include_release": True}
 DEMO_REQUEST = {"include_release": True}
 
@@ -105,8 +111,46 @@ def load_document(data_dir: Path, appid: int) -> dict | None:
     return document if valid_document(document, appid) else None
 
 
+def refresh_labels(data_dir: Path, items: dict, now: datetime, client=None) -> dict:
+    """Give catalog games the languages and tags Steam lists now.
+
+    Only games that differ are written. Steam's tag names are asked for once,
+    when some game's tags differ; if they cannot be read, tags wait for the
+    next run and languages do not.
+    """
+    client = client or SteamClient()
+    updated, pending, unread, named = [], [], [], None
+    for path in sorted((data_dir / "games").glob("*.json"), key=lambda path: int(path.stem)):
+        item = items.get(path.stem)
+        if not isinstance(item, dict):
+            continue
+        record = load_json(path)
+        changes = changed_languages(record, item)
+        if tags_changed(record, item):
+            if named is None:
+                try:
+                    named = bool(client.tag_names("english") and client.tag_names("tchinese"))
+                except (RuntimeError, requests.RequestException, ValueError, TypeError):
+                    named = False
+            payload = store_taxonomy(client, record["appid"], item, {}) if named else None
+            if payload is None:
+                unread.append(record["appid"])
+            else:
+                fields = taxonomy_fields(payload, record["appid"], timestamp(now))
+                changes.update({key: fields[key] for key in LABEL_KEYS if key in fields})
+        if not changes:
+            continue
+        if len(updated) >= MAX_LABEL_UPDATES:
+            pending.append(record["appid"])
+            continue
+        write_json(path, {**record, **changes})
+        updated.append(record["appid"])
+    return {"labels_updated_appids": updated, "labels_pending_count": len(pending),
+            "labels_unread_appids": unread}
+
+
 def refresh_store_facts(data_dir: Path, appids: list[int], now: datetime, fetch=fetch_items,
-                        packages=fetch_packages) -> dict:
+                        packages=fetch_packages, tags=None) -> dict:
     """Check every game; a failed batch keeps each game's last confirmed values.
 
     Advance Access that has begun stays on record when Steam stops returning
@@ -121,7 +165,7 @@ def refresh_store_facts(data_dir: Path, appids: list[int], now: datetime, fetch=
         previous = None
     previous = previous if valid_facts_document(previous) else None
     old = (previous or {}).get("games", {})
-    games, changed, failed, stop_reason = {}, [], [], ""
+    games, changed, failed, stop_reason, read = {}, [], [], "", {}
     package_count, package_failed = 0, []
     demo_count, demo_failed = 0, []
     for offset in range(0, len(appids), BATCH_SIZE):
@@ -130,6 +174,7 @@ def refresh_store_facts(data_dir: Path, appids: list[int], now: datetime, fetch=
         if not stop_reason:
             try:
                 items = fetch(batch, FACTS_REQUEST)
+                read.update(items)
             except (RuntimeError, requests.RequestException, ValueError, TypeError) as error:
                 if isinstance(error, SteamRateLimit):
                     stop_reason = "steam_rate_limit"
@@ -198,11 +243,12 @@ def refresh_store_facts(data_dir: Path, appids: list[int], now: datetime, fetch=
                                                 if (entry.get("early_access") or {}).get("full_release_at")),
             "facts_demo_appids": sorted(int(key) for key, entry in games.items() if entry.get("demo")),
             "facts_demo_count": demo_count, "facts_demo_failed_appids": demo_failed,
-            "facts_publish": publish, "facts_stop_reason": stop_reason}
+            "facts_publish": publish, "facts_stop_reason": stop_reason,
+            **refresh_labels(data_dir, read, now, tags)}
 
 
 def refresh(data_dir: Path, *, max_games: int = 300, max_seconds: int = 300,
-            now: datetime | None = None, fetch=fetch_items, packages=fetch_packages) -> dict:
+            now: datetime | None = None, fetch=fetch_items, packages=fetch_packages, tags=None) -> dict:
     strict_catalog(data_dir, require_index=True)
     now = now or datetime.now(timezone.utc)
     blocked = catalog.excluded_public_appids(data_dir)
@@ -267,7 +313,7 @@ def refresh(data_dir: Path, *, max_games: int = 300, max_seconds: int = 300,
             checkpoints[str(appid)] = {"attempted_at": timestamp(now), "checked_at": timestamp(now),
                                        "outcome": "success"}
 
-    facts = refresh_store_facts(data_dir, appids, now, fetch, packages)
+    facts = refresh_store_facts(data_dir, appids, now, fetch, packages, tags)
     deadlines = {appid: due_at(checkpoints.get(str(appid), {}), documents[appid] is not None) for appid in appids}
     retry = retry_pending(appids, checkpoints)
     pending = sorted({appid for appid in appids if deadlines[appid] <= now} | set(retry))

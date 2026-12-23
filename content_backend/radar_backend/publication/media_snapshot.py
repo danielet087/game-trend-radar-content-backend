@@ -1,4 +1,5 @@
-"""Freeze refreshed media files, store facts and Steam references; replay them against the latest data."""
+"""Freeze refreshed media files, store facts, Steam references and catalog games'
+languages and tags; replay them against the latest data."""
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -16,12 +17,16 @@ from radar_backend.domain.steam_references import (CONSOLE_FILE, REFERENCES_FILE
 from radar_backend.domain.steam_references import STATUS_FILE as REFERENCE_STATUS_FILE
 from radar_backend.domain.steam_references import aware_time as reference_time
 from radar_backend.domain.steam_references import valid_document as valid_references_document
+from radar_backend.domain.store_labels import LABEL_KEYS, valid_labels
 from radar_backend.publication import catalog
-from radar_backend.publication.content_snapshot import strict_catalog
+from radar_backend.publication.content_snapshot import strict_catalog, validate_snapshot
 from radar_backend.state.json_documents import load_json, write_json
 
 OWNED_PATHS = (f"data/{MEDIA_DIR}/", f"data/{STATUS_FILE}", f"data/{MANIFEST}", f"data/{FACTS_FILE}",
-               f"data/{REFERENCES_FILE}", f"data/{REFERENCE_STATUS_FILE}")
+               f"data/{REFERENCES_FILE}", f"data/{REFERENCE_STATUS_FILE}",
+               # Languages and tags are part of the catalog records.
+               "data/games/", "data/calendar/", "data/lists/", "data/index.json",
+               "data/steam_upcoming.json", "data/catalog.json")
 
 
 def _load_references(path: Path) -> dict | None:
@@ -77,10 +82,15 @@ def freeze(frontend: Path, *, input_revision: str) -> dict:
         references = _load_references(data / REFERENCES_FILE)
         if references is None:
             raise RuntimeError("Refreshed Steam references are malformed")
+    labels = []
+    for appid in status.get("labels_updated_appids", []):
+        record = load_json(data / "games" / f"{int(appid)}.json")
+        labels.append({"appid": int(appid), "checked_at": status["generated_at"],
+                       "fields": {key: record[key] for key in LABEL_KEYS if key in record}})
     return {"schema_version": 1, "kind": "steam_media", "input_revision": input_revision,
             "prepared_at": timestamp(datetime.now(timezone.utc)), "documents": documents,
             "store_facts": store, "status": status, "references": references,
-            "reference_status": reference_status}
+            "reference_status": reference_status, "labels": labels}
 
 
 class FrozenMediaPublication:
@@ -101,6 +111,10 @@ class FrozenMediaPublication:
         if reference_status is not None and (not isinstance(reference_status, dict)
                                              or not isinstance(reference_status.get("checkpoints"), dict)):
             raise RuntimeError("Frozen media batch contains a malformed Steam reference status")
+        for patch in frozen.get("labels") or []:
+            if (type(patch.get("appid")) is not int or aware_time(patch.get("checked_at")) is None
+                    or not valid_labels(patch.get("fields"))):
+                raise RuntimeError("Frozen media batch contains malformed languages or tags")
         self.frozen = frozen
         self.payload_revision = snapshot_revision(frozen)
         self.result = {}
@@ -143,10 +157,34 @@ class FrozenMediaPublication:
                                                       "reference_count": len((document or {}).get("games", []))})
         return {row["appid"] for row in (document or {}).get("games", [])}, outcome
 
+    def _labels(self, data: Path, blocked: set[int]) -> tuple[list[int], list[int]]:
+        """Put newer languages and tags on the latest records, then rebuild the lists once."""
+        prepared, updated, superseded = self.frozen["prepared_at"], [], []
+        for patch in self.frozen.get("labels") or []:
+            appid, path = patch["appid"], data / "games" / f"{patch['appid']}.json"
+            record = load_json(path) if path.is_file() and appid not in blocked else None
+            # A record read in full since then already has what Steam lists now.
+            if record is None or (aware_time(record.get("content_enriched_at")) or MINIMUM_TIME) > aware_time(
+                    patch["checked_at"]):
+                superseded.append(appid)
+                continue
+            merged = {**record, **patch["fields"]}
+            if merged == record:
+                continue
+            write_json(path, merged)
+            catalog._update_month_file(data, merged["release_start"][:7], appid, merged, generated_at=prepared)
+            updated.append(appid)
+        if updated:
+            now = aware_time(prepared)
+            catalog._rebuild_small_indexes(data, generated_at=prepared, now=now)
+            validate_snapshot(data, now=now)
+        return updated, superseded
+
     def __call__(self, frontend: Path) -> None:
         data = frontend / "data"
         strict_catalog(data, require_index=True)
         blocked = catalog.excluded_public_appids(data)
+        labels_updated, labels_superseded = self._labels(data, blocked)
         steam = {int(load_json(path)["appid"]) for path in (data / "games").glob("*.json")}
         references, reference_result = self._references(data, steam, blocked)
         # Steam versions of console games get media and store facts like catalog games.
@@ -206,6 +244,7 @@ class FrozenMediaPublication:
                   "pending_count": len(pending), "complete": not pending and not superseded,
                   "store_facts": facts_result, "references": reference_result,
                   "reference_count": len(references - blocked),
+                  "labels_updated_appids": labels_updated, "labels_superseded_appids": labels_superseded,
                   "next_due_at": timestamp(max(min(deadlines.values()), now)) if deadlines else None}
         write_json(data / STATUS_FILE, result)
         write_json(data / MANIFEST, {"schema_version": 1, "operation": "steam_media",
