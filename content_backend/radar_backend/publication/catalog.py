@@ -91,14 +91,7 @@ def _rebuild_small_indexes(data_dir: Path, *, generated_at: str | None = None, n
     released = [
         int(row["appid"]) for row in rows
         if released_from <= row["release_start"] < today_s
-        and (
-            int(row["followers"] or 0) >= 5000
-            or is_twitch_qualified(row)
-            or (
-                int(row["followers"] or 0) > 3000
-                and row.get("recent_source") in {"tracked_release", "direct_release"}
-            )
-        )
+        and (int(row["followers"] or 0) >= 5000 or is_twitch_qualified(row))
     ]
 
     prior_index = {}
@@ -157,10 +150,7 @@ def _shard_in_sync(data_dir: Path, record: dict, *, now: datetime | None = None)
         expected_upcoming = day >= today and (int(record["followers"] or 0) >= 5000 or is_twitch_qualified(record))
         expected_released = (
             today - timedelta(days=30) <= day < today
-            and (int(record["followers"] or 0) >= 5000 or is_twitch_qualified(record) or (
-                int(record["followers"] or 0) > 3000
-                and record.get("recent_source") in {"tracked_release", "direct_release"}
-            ))
+            and (int(record["followers"] or 0) >= 5000 or is_twitch_qualified(record))
         )
         return (
             row == record
