@@ -214,16 +214,36 @@ def record_from_snapshot(
         and store_resolution is not None
         and store_resolution['release_start'] == event_release_date
     )
+    browse_released = (
+        str(stamp).isdigit()
+        and 0 < int(stamp) <= observed_now.timestamp()
+        and not release.get("is_coming_soon", en.get("is_coming_soon", False))
+        and not release.get("coming_soon_display")
+    )
+    store_released = (
+        details.get('type') == 'game'
+        and type(details.get('steam_appid')) is int and details['steam_appid'] == appid
+        and visible_release.get('coming_soon') is False
+        and official_day is not None
+    )
+    # An ordinary event can come after the launch too: a game first counted on
+    # its launch day, or one the owner asked for later. It has no public record
+    # yet, so both official sources must confirm the very day the event names.
+    released_day = (
+        resolve_store_release_day(official_day, release_time_utc)
+        if browse_released and store_released else None
+    )
+    event_exact_released = (
+        admission is None and not allow_historical
+        and released_day is not None and released_day['release_start'] == event_release_date
+    )
     historical_release = (
         (allow_historical or admission is not None)
         and valid_date(event_release_date)
         and (event_release_date < today
              or (admission is not None and event_release_date == today))
-        and str(stamp).isdigit()
-        and 0 < int(stamp) <= observed_now.timestamp()
-        and not release.get("is_coming_soon", en.get("is_coming_soon", False))
-        and not release.get("coming_soon_display")
-    ) or twitch_exact_released
+        and browse_released
+    ) or twitch_exact_released or event_exact_released
     if release.get("coming_soon_display") != "date_full" and not historical_release:
         raise RuntimeError(
             f"Steam AppID {appid} does not have a publicly announced exact Store date"
@@ -231,20 +251,17 @@ def record_from_snapshot(
     # An existing historical record can carry an old candidate date. Correct
     # it only when both fresh official sources agree on the same Taiwan day.
     # This is ordinary date verification, not the Twitch conflict exception.
-    ordinary_exact_released = (
+    ordinary_exact_released = event_exact_released or (
         admission is None and allow_historical and historical_release
-        and details.get('type') == 'game'
-        and type(details.get('steam_appid')) is int and details['steam_appid'] == appid
-        and visible_release.get('coming_soon') is False
-        and official_day is not None and official_day == release_timestamp_taipei_date
+        and store_released and official_day == release_timestamp_taipei_date
     )
     if admission is not None and release_time_utc is None:
         raise RuntimeError(f'Steam AppID {appid} release timestamp does not agree with the Taiwan date')
     release_date_resolution = None
     if ordinary_exact_released:
-        release_start = official_day
+        release_start = released_day['release_start']
         release_date_conflict = False
-        release_date_resolution = resolve_store_release_day(official_day, release_time_utc)
+        release_date_resolution = released_day
     if admission is not None and (historical_release or release_date_conflict):
         release_date_resolution = store_resolution
         if (
