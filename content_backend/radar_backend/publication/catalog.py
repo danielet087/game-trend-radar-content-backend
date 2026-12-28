@@ -8,7 +8,7 @@ from radar_backend.adapters.player_categories import has_verified_categories
 from radar_core.domain.mature_content import LEGACY_DESCRIPTOR4_ONLY, decide_content
 from radar_core.domain.twitch_admission import is_twitch_qualified
 from radar_backend.domain.content import TAIPEI, valid_date
-from radar_backend.adapters.catalog_rules import keep_newer_release
+from radar_backend.adapters.catalog_rules import keep_newer_release, metadata_gaps
 from radar_backend.state.json_documents import load_json, write_json as _write_json
 from radar_backend.adapters.catalog_projection import write_catalog_projection
 from radar_backend.domain.catalog_projection import (
@@ -178,6 +178,24 @@ def _shard_in_sync(data_dir: Path, record: dict, *, now: datetime | None = None)
         )
     except (OSError, ValueError, TypeError, KeyError, StopIteration):
         return False
+
+
+def already_published(data_dir: Path, *, appid: int, followers: int | None, release_date: str,
+                      twitch_admission: dict | None) -> bool:
+    """Whether the catalog already holds what this hand-off asks for, with nothing missing.
+
+    The Steam backend hands a game over again when it stopped right after
+    sending, before it could note that it had.
+    """
+    path = data_dir / "games" / f"{appid}.json"
+    if not path.is_file():
+        return False
+    record = load_json(path)
+    event = {"appid": appid, "followers": followers, "release_start": release_date,
+             "twitch_admission": twitch_admission}
+    return (record.get("content_enrichment_signature") == f"{appid}:{followers}:{release_date}"
+            and not metadata_gaps(record, event)
+            and _shard_in_sync(data_dir, record))
 
 
 def excluded_public_appids(data_dir: Path) -> set[int]:
