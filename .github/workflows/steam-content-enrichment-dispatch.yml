@@ -89,9 +89,13 @@ jobs:
         env:
           EVENT_ACTION: ${{ github.event.action }}
         run: |
-          FORCE_ARG=""
+          EVENT_ARG=""
           if [ "$EVENT_ACTION" = "steam_game_refresh" ]; then
-            FORCE_ARG="--force"
+            EVENT_ARG="--force"
+          elif [ -n "$EVENT_ACTION" ]; then
+            # The same hand-off can arrive twice. A run started by hand has no
+            # action and always reads Steam.
+            EVENT_ARG="--skip-published"
           fi
           ADMISSION_ARGS=()
           if [ -f "$TWITCH_ADMISSION_PATH" ]; then
@@ -103,7 +107,7 @@ jobs:
             --release-date "$RELEASE_DATE" \
             --follower-checked-at "$OFFICIAL_CHECKED_AT_TAIPEI" \
             --data-dir frontend/data \
-            "${ADMISSION_ARGS[@]}" $FORCE_ARG
+            "${ADMISSION_ARGS[@]}" $EVENT_ARG
 
       - name: Freeze validated game for publication
         run: |

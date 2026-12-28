@@ -1,23 +1,28 @@
 """Frozen replay contracts against a database like production's, with no source APIs."""
 from __future__ import annotations
+import contextlib
 import copy
 from datetime import datetime, timezone
 import hashlib
+import io
 import itertools
 import json
 import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from radar_core.publication import PublicationError, publish_with_retry, snapshot_revision
 from radar_core.storage import data_home, documents, primary, primary_store
 from radar_core.storage.sql import SqliteClient, StorageError
 from radar_core.storage.workspace import BASELINE, DatabaseWorkspace, hydrate_directory
-from radar_backend.jobs import publish_content
+from radar_backend.jobs import enrich_content, publish_content
 from radar_backend.jobs.prepare_state import FRONTEND
 from radar_backend.publication import catalog
 from radar_backend.publication.content_snapshot import (
@@ -27,6 +32,7 @@ from radar_backend.publication.content_snapshot import (
 from radar_backend.domain.catalog_projection import RETIRED_FIELDS
 from radar_backend.state.json_documents import load_json, write_json
 from steam_player_modes import BROWSE_SOURCE
+from test_twitch_steam_admission import proof, row as twitch_row
 
 CHECKED = "2020-01-01T00:00:00Z"
 SOURCE = FRONTEND + "@main"
@@ -572,7 +578,83 @@ class ContentPublicationTests(DatabaseFixture):
         self.assertEqual(self.remote_json("data/" + ACTIVITY_ORIGINS_PATH)["events"], events)
 
 
+class RepeatedHandOffTests(DatabaseFixture):
+    """The Steam backend sends a game again when it stopped before noting that it had."""
+
+    def reads_steam(self, *options, followers="6000", release="2099-01-01", admission=None):
+        """Run the job on the newest catalog; False when it finished without a Steam request."""
+        steam = Mock(side_effect=lambda _session, **event: record(
+            event["appid"], followers=event["followers"], release_start=event["event_release_date"],
+            main_capsule_image=""))
+        arguments = ["--appid", "123", "--followers", followers, "--release-date", release,
+                     "--follower-checked-at", CHECKED, "--data-dir", str(self.frontend / "data"), *options]
+        if admission is not None:
+            write_json(self.root / "admission.json", admission)
+            arguments += ["--twitch-admission", str(self.root / "admission.json")]
+        with patch.object(sys, "argv", ["enrich_game.py", *arguments]), contextlib.redirect_stdout(io.StringIO()):
+            enrich_content.main(build_record=steam, publish=Mock(return_value=True))
+        return steam.called
+
+    def test_a_hand_off_that_arrives_twice_reads_steam_once(self):
+        self.assertTrue(self.reads_steam("--skip-published"))
+        self.publish(self.freeze())
+        self.reset(self.frontend)
+        published = self.remote_json("data/games/123.json")
+        self.assertFalse(self.reads_steam("--skip-published"))
+        # The steps after it run as ever, and change nothing about the game.
+        self.assertEqual(changed_paths(self.frontend), [])
+        self.publish(freeze_enrichment(self.frontend, appid=123, followers=6000, event_release_date="2099-01-01",
+                                       force=False, input_revision=self.revision()))
+        self.assertEqual(self.remote_json("data/games/123.json"), published)
+        self.assertEqual(self.remote_json("data/calendar/2099-01.json")["count"], 2)
+
+    def test_a_refresh_and_a_run_by_hand_always_read_steam(self):
+        catalog.upsert_sharded(self.frontend / "data", record(123), "2099-01-01")
+        self.assertTrue(self.reads_steam())
+        self.assertTrue(self.reads_steam("--force"))
+
+    def test_news_in_the_hand_off_or_a_gap_in_the_catalog_reads_steam(self):
+        data = self.frontend / "data"
+        catalog.upsert_sharded(data, record(123, release_date_verified_at=CHECKED), "2099-01-01")
+        self.assertFalse(self.reads_steam("--skip-published"))
+        self.assertTrue(self.reads_steam("--skip-published", followers="6001"))
+        self.assertTrue(self.reads_steam("--skip-published", release="2099-01-02"))
+        (data / "calendar/2099-01.json").unlink()
+        self.assertTrue(self.reads_steam("--skip-published"))
+        for gap in ({"tags_fetch_status": "retry"}, {"description_checked_at": None}, {"categories_source": None}):
+            with self.subTest(gap=gap):
+                self.reset(self.frontend)
+                catalog.upsert_sharded(data, record(123, **gap), "2099-01-01")
+                self.assertTrue(self.reads_steam("--skip-published"))
+
+    def test_a_twitch_hand_off_is_the_same_only_with_the_same_proof(self):
+        game = {**twitch_row("2099-01-01", followers=None), "follower_checked_at": None}
+        catalog.upsert_sharded(self.frontend / "data", game, "2099-01-01")
+        event = {"followers": "", "release": "2099-01-01"}
+        self.assertFalse(self.reads_steam("--skip-published", admission=proof(), **event))
+        self.assertTrue(self.reads_steam(
+            "--skip-published", admission={**proof(), "checked_at": "2026-10-03T08:00:00Z"}, **event))
+
+
 class WorkflowPublicationTests(unittest.TestCase):
+    def test_only_an_automatic_hand_off_may_skip_steam(self):
+        root = Path(__file__).resolve().parents[1]
+        workflow = (root / ".github/workflows/steam-content-enrichment-dispatch.yml").read_text()
+        step = workflow.split("      - name: Enrich one qualified game", 1)[1].split("      - name:", 1)[0]
+        command = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        for action, option in (("steam_game_qualified", "--skip-published"), ("", None),
+                               ("steam_game_twitch_discovered", "--skip-published"), ("steam_game_refresh", "--force")):
+            with self.subTest(action=action):
+                result = subprocess.run(["bash", "-e", "-c", 'python() { printf "%s\\n" "$@"; }\n' + command],
+                                        env={**os.environ, "EVENT_ACTION": action, "TWITCH_ADMISSION_PATH": "none",
+                                             "APPID": "123", "OFFICIAL_FOLLOWERS": "", "RELEASE_DATE": "2099-01-01",
+                                             "OFFICIAL_CHECKED_AT_TAIPEI": ""},
+                                        text=True, capture_output=True, check=True)
+                given = result.stdout.splitlines()
+                self.assertEqual(given[:5], ["content_backend/enrich_game.py", "--appid", "123", "--followers", ""])
+                self.assertEqual([word for word in given if word in {"--skip-published", "--force"}],
+                                 [option] if option else [])
+
     def test_publication_commands_need_only_the_database_and_fixed_attempts_in_job(self):
         root = Path(__file__).resolve().parents[1]
         for workflow in ("steam-content-enrichment-dispatch.yml", "steam-catalog-reconcile.yml"):

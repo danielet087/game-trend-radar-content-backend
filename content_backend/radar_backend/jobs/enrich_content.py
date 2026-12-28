@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 from radar_core.domain.twitch_admission import normalize_twitch_admission
 from radar_backend.domain.content import valid_date
-from radar_backend.publication.catalog import excluded_public_appids, upsert_sharded
+from radar_backend.publication.catalog import already_published, excluded_public_appids, upsert_sharded
 from radar_backend.bootstrap import build_record as production_build_record, content_session
 from radar_backend.state.json_documents import load_json
 
@@ -18,6 +18,8 @@ def main(*, build_record=production_build_record, publish=upsert_sharded) -> Non
     parser.add_argument("--follower-checked-at")
     parser.add_argument("--data-dir", type=Path, required=True)
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--skip-published", action="store_true",
+                        help="Do not read Steam when the catalog already holds this very hand-off")
     parser.add_argument('--twitch-admission', type=Path, help='Verified Twitch discovery proof JSON')
     args = parser.parse_args()
     if args.appid <= 0:
@@ -41,6 +43,15 @@ def main(*, build_record=production_build_record, publish=upsert_sharded) -> Non
 
     if args.appid in excluded_public_appids(args.data_dir):
         raise SystemExit(f"AppID {args.appid} excluded by official Steam adult-content audit")
+
+    if args.skip_published and already_published(
+            args.data_dir, appid=args.appid, followers=args.followers,
+            release_date=args.release_date, twitch_admission=admission):
+        print("CONTENT_ENRICHMENT_RESULT", json.dumps({
+            "appid": args.appid, "followers": args.followers, "release_date": args.release_date,
+            "changed": False, "already_published": True,
+        }), flush=True)
+        return
 
     session = content_session()
     record = build_record(
