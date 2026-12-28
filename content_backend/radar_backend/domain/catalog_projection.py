@@ -21,8 +21,6 @@ FIELDS = (
     "release_date_timezone",
     "followers",
     "follower_checked_at",
-    "recent_source",
-    "first_week_qualified_at",
     "header_image",
     "header_image_2x",
     "main_capsule_image",

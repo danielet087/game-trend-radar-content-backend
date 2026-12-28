@@ -268,7 +268,7 @@ def validate_snapshot(data_dir: Path, *, now: datetime | None = None) -> None:
         raise RuntimeError("Missing calendar shard")
     today = (now or datetime.now(TAIPEI)).astimezone(TAIPEI).date()
     upcoming = [row["appid"] for row in rows if row["release_start"] >= today.isoformat() and ((row["followers"] or 0) >= 5000 or is_twitch_qualified(row))]
-    released = [row["appid"] for row in rows if (today - timedelta(days=30)).isoformat() <= row["release_start"] < today.isoformat() and ((row["followers"] or 0) >= 5000 or is_twitch_qualified(row) or ((row["followers"] or 0) > 3000 and row.get("recent_source") in {"tracked_release", "direct_release"}))]
+    released = [row["appid"] for row in rows if (today - timedelta(days=30)).isoformat() <= row["release_start"] < today.isoformat() and ((row["followers"] or 0) >= 5000 or is_twitch_qualified(row))]
     for name, expected in (("upcoming", upcoming), ("released", released)):
         value = load_json(data_dir / "lists" / f"{name}.json")
         if value.get("appids") != expected or value.get("count") != len(expected):
