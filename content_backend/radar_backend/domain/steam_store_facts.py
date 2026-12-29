@@ -27,6 +27,11 @@ Store Browse lists only demos that are out, sometimes twice). It is an app of
 its own; the time it went up on Steam is its release.steam_release_date, read
 once and kept while Steam lists the same demo. A game whose demo Steam no
 longer lists has none.
+
+Reviews are the count, the positive share and Steam's own grade for them, in
+the words Steam shows (all languages, as review_score_label says). They change
+all day, so a new count alone does not publish the file (FACT_KEYS): it goes
+out with the next publication, within REPUBLISH_INTERVAL.
 """
 from __future__ import annotations
 
@@ -273,6 +278,23 @@ def demo(item: dict, demos: dict | None, earlier: dict | None = None) -> dict | 
     return {"appid": appid, "released_at": timestamp(at)} if at else None
 
 
+def reviews(item: dict) -> dict | None:
+    """Steam's reviews: how many, the positive percentage, the grade (1 to 9)
+    and its name. None without a review; no grade below ten reviews, where
+    Steam gives 0."""
+    found = item.get("reviews")
+    summary = found.get("summary_filtered") if isinstance(found, dict) else None
+    if not isinstance(summary, dict):
+        return None
+    count, percent, level = (summary.get(key) for key in ("review_count", "percent_positive", "review_score"))
+    if type(count) is not int or count <= 0 or type(percent) is not int or not 0 <= percent <= 100:
+        return None
+    label = summary.get("review_score_label")
+    graded = type(level) is int and 1 <= level <= 9 and isinstance(label, str) and bool(label.strip())
+    return {"count": count, "percent": percent, "level": level if graded else None,
+            "label": label.strip() if graded else None}
+
+
 def store_facts(appid: int, item: dict, packages: dict | None = None, earlier: dict | None = None, *,
                 demos: dict | None = None, earlier_demo: dict | None = None) -> dict:
     """The page-facing facts from one Store Browse item (and its edition
@@ -283,9 +305,10 @@ def store_facts(appid: int, item: dict, packages: dict | None = None, earlier: d
     return {"price": price(item), "rating": rating(item), "steam_deck": steam_deck(item),
             "advance_access": advance_access(item, packages),
             "early_access": early_access(item, earlier), "release": release(item),
-            "demo": demo(item, demos, earlier_demo)}
+            "demo": demo(item, demos, earlier_demo), "reviews": reviews(item)}
 
 
+# What publishes the file when it changes; reviews are left out on purpose.
 FACT_KEYS = ("price", "rating", "steam_deck", "advance_access", "early_access", "release", "demo")
 
 
@@ -366,6 +389,18 @@ def _valid_demo(value: object) -> bool:
             and type(value["appid"]) is int and value["appid"] > 0 and aware_time(value["released_at"]) is not None)
 
 
+def _valid_reviews(value: object) -> bool:
+    if value is None:
+        return True
+    if not isinstance(value, dict) or set(value) != {"count", "percent", "level", "label"}:
+        return False
+    level, label = value["level"], value["label"]
+    return (type(value["count"]) is int and value["count"] > 0
+            and type(value["percent"]) is int and 0 <= value["percent"] <= 100
+            and ((level is None and label is None)
+                 or (type(level) is int and 1 <= level <= 9 and isinstance(label, str) and bool(label.strip()))))
+
+
 def valid_entry(entry: object) -> bool:
     if not isinstance(entry, dict) or aware_time(entry.get("checked_at")) is None:
         return False
@@ -379,7 +414,8 @@ def valid_entry(entry: object) -> bool:
             and entry.get("steam_deck") in (None, *DECK.values())
             and _valid_advance_access(entry.get("advance_access"))
             and _valid_early_access(entry.get("early_access"))
-            and _valid_release(entry.get("release")) and _valid_demo(entry.get("demo")))
+            and _valid_release(entry.get("release")) and _valid_demo(entry.get("demo"))
+            and _valid_reviews(entry.get("reviews")))
 
 
 def valid_document(document: object) -> bool:

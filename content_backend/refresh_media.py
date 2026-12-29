@@ -45,7 +45,8 @@ MAX_LABEL_UPDATES = 100
 DATA_REQUEST = {"include_assets": True, "include_screenshots": True, "include_trailers": True,
                 "include_basic_info": True}
 FACTS_REQUEST = {"include_ratings": True, "include_platforms": True, "include_all_purchase_options": True,
-                 "include_release": True, "include_supported_languages": True, "include_tag_count": TAG_LIMIT}
+                 "include_release": True, "include_supported_languages": True, "include_tag_count": TAG_LIMIT,
+                 "include_reviews": True}
 PACKAGE_REQUEST = {"include_release": True}
 DEMO_REQUEST = {"include_release": True}
 
