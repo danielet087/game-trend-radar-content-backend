@@ -34,7 +34,7 @@ class StoreFactParsingTests(unittest.TestCase):
                       "discount_ends_at": "2026-11-30T18:00:00Z"},
             "rating": {"code": "C15", "label": "輔15級", "descriptors": ["暴力", "不當言語"]},
             "steam_deck": "verified", "advance_access": None, "early_access": None, "release": None,
-            "demo": None})
+            "demo": None, "reviews": None})
 
     def test_descriptors_normalize_chinese_english_split_and_joined_names(self):
         self.assertEqual(descriptors(["性,", "暴力,", "不當言語"]), ["性", "暴力", "不當言語"])
@@ -42,6 +42,35 @@ class StoreFactParsingTests(unittest.TestCase):
         self.assertEqual(descriptors(["性,暴力,反社會性,戀愛交友", "drugs"]), ["性", "暴力", "毒品", "反社會性", "戀愛交友"])
         self.assertEqual(descriptors(["牌類及益智娛樂"]), ["牌類及益智娛樂"])
         self.assertEqual(descriptors("Violence"), [])
+
+    def test_reviews_keep_the_count_the_share_and_steams_own_grade(self):
+        def read(**summary):
+            return store_facts(123, store_item(reviews={"summary_filtered": summary}))["reviews"]
+        graded = read(review_count=297, percent_positive=75, review_score=6, review_score_label="大多好評")
+        self.assertEqual(graded, {"count": 297, "percent": 75, "level": 6, "label": "大多好評"})
+        # Under ten reviews Steam gives grade 0, and its label only counts them.
+        few = read(review_count=6, percent_positive=100, review_score=0, review_score_label="6 篇使用者評論")
+        self.assertEqual(few, {"count": 6, "percent": 100, "level": None, "label": None})
+        self.assertIsNone(read(review_count=0, percent_positive=0, review_score=0, review_score_label="無使用者評論"))
+        self.assertIsNone(read(review_count="297", percent_positive=75))
+        for reviews in (None, [], {}, {"summary_filtered": None}):
+            self.assertIsNone(store_facts(123, store_item(reviews=reviews))["reviews"])
+
+    def test_reviews_are_checked_and_a_new_count_alone_waits_for_the_next_publication(self):
+        reviews = {"count": 297, "percent": 75, "level": 6, "label": "大多好評"}
+        entry = {**store_facts(123, store_item()), "checked_at": "2026-12-29T00:00:00Z"}
+        for good in (None, reviews, {**reviews, "level": None, "label": None}):
+            self.assertTrue(valid_entry({**entry, "reviews": good}))
+        old = {key: value for key, value in entry.items() if key != "reviews"}
+        self.assertTrue(valid_entry(old), "a file from before the reviews")
+        for bad in ({**reviews, "count": 0}, {**reviews, "percent": 101}, {**reviews, "level": 10},
+                    {**reviews, "level": None}, {**reviews, "label": " "}, {"count": 3}, [], True):
+            self.assertFalse(valid_entry({**entry, "reviews": bad}))
+        now = datetime(2026, 12, 29, 6, tzinfo=timezone.utc)
+        before = facts_document({"123": old}, "2026-12-29T00:00:00Z", "Steam")
+        after = facts_document({"123": {**entry, "reviews": reviews}}, "2026-12-29T06:00:00Z", "Steam")
+        self.assertFalse(needs_publication(before, after, now))
+        self.assertTrue(needs_publication(before, after, now + timedelta(hours=14)))
 
     def test_only_known_csrr_codes_become_ratings(self):
         self.assertEqual(rating({"game_rating": {"agency": 13, "rating": "G", "descriptors": []}})["label"], "普遍級")
